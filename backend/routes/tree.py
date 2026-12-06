@@ -1,25 +1,34 @@
 """
 routes/tree.py   (UPDATED)
 ──────────────────────────
-  GET /api/tree                     — the user's MAIN family tree (root = the logged-in user)
-  GET /api/tree/member/{member_id}  — the family tree of ONE member, fetched by that member's id
-  GET /api/tree/stats               — dashboard statistics
+  GET  /api/tree                          main family tree (root = the logged-in user)
+  GET  /api/tree/member/{member_id}       tree of the clicked member (maps the card to a registered account)
+  GET  /api/tree/account/{user_id}        NEW: a registered account's actual tree, fetched by its unique user id
+  POST /api/tree/links/request            NEW: ask a registered account to share its tree
+  GET  /api/tree/links/incoming           NEW: requests addressed to ME (and who I currently share with)
+  POST /api/tree/links/{id}/decide        NEW: allow / decline / stop sharing
+  GET  /api/tree/stats                    dashboard statistics
 
-WHAT  GET /api/tree/member/{member_id}  RETURNS
-    1. If the member has their OWN registered account (matched by mobile number) and that
-       account lists the logged-in user → that account's tree, exactly as stored there.
-    2. Otherwise → the relationships stored on that member's record, followed through the
-       stored parent / child / spouse / sibling links.  Nothing is inferred or recalculated.
-    In both cases the logged-in user is the one marked ROOT, wherever he or she appears.
-
-The endpoint only READS.  No relationship, record or root is ever changed.
+HOW CLICKING "PRIYA" WORKS
+    1. the clicked card is Priya's record inside Ram Kumar's tree
+    2. utils/account_access.resolve_account maps it to Priya's REGISTERED ACCOUNT → her user id
+    3. if Priya has consented → her tree is loaded by that user id  (members.user_id == her id)
+    4. if not → only the relationships stored in Ram Kumar's tree are shown, WITH the reason
+    Ram Kumar stays highlighted as ROOT in every tree.  Nothing is ever written to a tree.
 """
+
+from datetime import datetime
+from typing import Literal, Optional
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 
-from config.database import get_members_collection
-from utils.account_access import authorized_for_account, linked_account_for_member
+from config.database import get_members_collection, get_users_collection
+from utils.account_access import (
+    authorized_for_account, is_mobile, links_collection, listed_in_account,
+    resolve_account, user_by_id,
+)
 from utils.auth import get_current_user
 from utils.family_scope import family_ids
 from utils.self_member import ensure_self_member
@@ -40,14 +49,14 @@ COLORS = {
 
 
 async def _load_members(user_id: str):
-    """Every member of THIS user (and nobody else's)."""
+    """Every member of ONE account (members.user_id == that account's unique user id)."""
     cursor = get_members_collection().find({"user_id": user_id}).sort("created_at", 1)
     members = []
     async for m in cursor:
         members.append({
             "id":         str(m["_id"]),
             "gender":     m.get("gender"),
-            "is_self":    bool(m.get("is_self")),          # True only for the user's own root record
+            "is_self":    bool(m.get("is_self")),          # True only for that account's own root record
             "first_name": m.get("first_name", ""),
             "last_name":  m.get("last_name", ""),
             "occupation": m.get("occupation") or "",
@@ -117,6 +126,87 @@ def _serialize(members, layout):
     return nodes, edges
 
 
+def _full_name(doc) -> str:
+    return f"{doc.get('first_name', '')} {doc.get('last_name', '')}".strip()
+
+
+async def _tree_payload(current_user, owner_id, center_id, *, whole_account, foreign, source, center_label,
+                        link_status=None, notice=None, highlight_member_id=None, account_user_id=None):
+    """Builds the nodes / edges of ONE account's tree, centred on `center_id`."""
+    members = await _load_members(owner_id)
+    ids = {m["id"] for m in members}
+    if not members or center_id not in ids:
+        raise HTTPException(status_code=404, detail="Member not found in your family tree")
+
+    keep = ids if whole_account else set(family_ids(center_id, members))
+    subset = [m for m in members if m["id"] in keep]
+
+    # the person highlighted with the ROOT badge is the LOGGED-IN USER wherever he or she appears
+    if foreign:
+        wanted = highlight_member_id if highlight_member_id in keep else None
+        viewer_mobile = current_user.get("mobile")
+        marked, display = False, []
+        for m in subset:
+            if wanted:
+                hit = (not marked) and m["id"] == wanted
+            else:
+                hit = (not marked) and is_mobile(viewer_mobile) and m.get("mobile") == viewer_mobile
+            marked = marked or hit
+            display.append({**m, "is_self": hit})
+    else:
+        display = [dict(m) for m in subset]               # the real is_self flag of the viewer's own account
+
+    layout = compute_layout([{**m, "is_self": m["id"] == center_id} for m in subset])
+    nodes, edges = _serialize(display, layout)
+    for n, m in zip(nodes, display):
+        n["label"] = ("★ " if m["is_self"] else "") + f"{m['first_name']}\n{m['last_name']}".strip()
+        n["borderWidth"] = 4 if m["is_self"] else 2
+        if foreign:                                        # someone else's account: names only, no contact details
+            n["profile"] = {"first_name": m["first_name"], "last_name": m["last_name"], "gender": m["gender"],
+                            "occupation": m["occupation"], "status": m["status"],
+                            "city": m["city"], "state": m["state"]}
+
+    main_root = await get_members_collection().find_one({"user_id": current_user["id"], "is_self": True})
+    return {
+        "root_id":         center_id,                      # centre of THIS view
+        "main_root_id":    str(main_root["_id"]) if main_root else None,
+        "source":          source,                         # own_account | linked_account
+        "account_user_id": account_user_id,                # the unique user id the tree was fetched by
+        "link_status":     link_status,
+        "center_label":    center_label,
+        "notice":          notice,
+        "nodes":           nodes,
+        "edges":           edges,
+        "generations":     layout["generations"],
+        "total_members":   len(subset),
+        "has_relations":   len(subset) > 1,
+    }
+
+
+def _center_of(members):
+    return next((m["id"] for m in members if m["is_self"]), members[0]["id"] if members else None)
+
+
+def _notice(status, member):
+    first = member.get("first_name", "this person")
+    return {
+        "not_acknowledged": f"{first} has a registered account. Send a request below to view their own family "
+                            "tree — they must allow it first. Until then only the relationships stored in your "
+                            "own tree are shown.",
+        "pending":          f"You asked {first} to share their family tree. It will open here as soon as they allow it. "
+                            "Until then only the relationships stored in your own tree are shown.",
+        "declined":         f"{first} has not allowed access to their family tree, so only the relationships stored "
+                            "in your own tree are shown.",
+        "no_mobile":        f"To open {first}'s own family tree, link their registered account below. "
+                            "Until then only the relationships stored in your own tree are shown.",
+        "no_account":       f"Nobody is registered with the mobile number saved for {first}. Link their registered "
+                            "account below once they have registered.",
+    }.get(status)
+
+
+# ══════════════════════════════════════════════════════════════
+# MAIN TREE
+# ══════════════════════════════════════════════════════════════
 @router.get("")
 async def get_family_tree(current_user: dict = Depends(get_current_user)):
     """The MAIN tree. The logged-in user is always its root (created automatically if missing)."""
@@ -133,103 +223,192 @@ async def get_family_tree(current_user: dict = Depends(get_current_user)):
     }
 
 
-def _is_mobile(v):
-    return isinstance(v, str) and len(v) == 10 and v.isdigit()
-
-
+# ══════════════════════════════════════════════════════════════
+# CLICKED MEMBER
+# ══════════════════════════════════════════════════════════════
 @router.get("/member/{member_id}")
 async def get_member_family_tree(member_id: str, current_user: dict = Depends(get_current_user)):
     """
-    The family tree of the member with this id.  Read-only.
+    The tree of the member with this id.  Read-only.
 
-    Security
-      • a member of the logged-in user's own account → always allowed
-      • a member of ANOTHER account → allowed only if that account lists the logged-in user
-        (see utils/account_access.py); otherwise the answer is a plain 404, exactly as if
-        the id did not exist
+      • member of ANOTHER account → readable only if that account consented (else a plain 404)
+      • member of MY account with a registered, consenting account → THAT account's tree,
+        fetched by its unique user id
+      • anything else → only the relationships stored for the member, plus the reason why
+        no separate account tree is shown
     """
     if not ObjectId.is_valid(member_id):
         raise HTTPException(status_code=400, detail="Invalid member id")
-
     viewer_id = current_user["id"]
-    members_col = get_members_collection()
-    doc = await members_col.find_one({"_id": ObjectId(member_id)})
+    doc = await get_members_collection().find_one({"_id": ObjectId(member_id)})
     not_found = HTTPException(status_code=404, detail="Member not found in your family tree")
     if not doc:
         raise not_found
     owner_id = doc["user_id"]
-    if owner_id != viewer_id and not await authorized_for_account(current_user, owner_id):
+    foreign = owner_id != viewer_id
+    if foreign and not await authorized_for_account(current_user, owner_id):
         raise not_found
+    await ensure_self_member(current_user)
 
-    await ensure_self_member(current_user)            # the viewer's own root always exists
-
-    foreign = owner_id != viewer_id                   # the tree being read belongs to someone else
-    source, link_status, notice = "own_account", None, None
-    center_label = "Selected member"
-    whole_account = bool(doc.get("is_self")) and not foreign
-
-    # does this member have a REAL account of their own?  then show THAT account's tree
+    link_status, notice = None, None
     if not foreign and not doc.get("is_self"):
-        link_status, linked = await linked_account_for_member(current_user, doc)
+        link_status, target, link = await resolve_account(current_user, doc)
         if link_status == "linked":
-            owner_id, foreign, source = str(linked["_id"]), True, "linked_account"
-            whole_account, center_label = True, "Tree owner"
-        elif link_status == "not_acknowledged":
-            notice = (f"{doc.get('first_name', '')} {doc.get('last_name', '')} has an account, but it does not "
-                      "list you yet, so only the relationships stored in your own tree are shown. "
-                      "To open their own tree they need to add you, with your mobile number, to it.")
+            target_id = str(target["_id"])
+            members = await _load_members(target_id)
+            if members:
+                return await _tree_payload(
+                    current_user, target_id, _center_of(members), whole_account=True, foreign=True,
+                    source="linked_account", center_label="Tree owner", link_status="linked",
+                    highlight_member_id=(link or {}).get("target_member_id"), account_user_id=target_id)
+            link_status = "no_account"
+        notice = _notice(link_status, doc)
 
-    members = await _load_members(owner_id)
-    if not members:
-        raise not_found
+    return await _tree_payload(
+        current_user, owner_id, member_id,
+        whole_account=bool(doc.get("is_self")) and not foreign, foreign=foreign,
+        source="own_account", center_label="Selected member",
+        link_status=link_status, notice=notice)
 
-    if source == "linked_account":
-        center_id = next((m["id"] for m in members if m["is_self"]), members[0]["id"])
-    else:
-        center_id = member_id
-    if center_id not in {m["id"] for m in members}:
-        raise not_found
 
-    keep = {m["id"] for m in members} if whole_account else set(family_ids(center_id, members))
-    subset = [m for m in members if m["id"] in keep]
+# ══════════════════════════════════════════════════════════════
+# A REGISTERED ACCOUNT, BY ITS UNIQUE USER ID
+# ══════════════════════════════════════════════════════════════
+@router.get("/account/{user_id}")
+async def get_account_tree(user_id: str, current_user: dict = Depends(get_current_user)):
+    """
+    The actual tree of the account with this unique user id (users._id).
+    Allowed for the owner, for an account that APPROVED the viewer, or one that already lists the viewer.
+    """
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    await ensure_self_member(current_user)
+    target = await user_by_id(user_id)
+    if not target or not await authorized_for_account(current_user, user_id):
+        raise HTTPException(status_code=404, detail="Account not found or not shared with you")
+    members = await _load_members(user_id)
+    link = await links_collection().find_one(
+        {"viewer_user_id": current_user["id"], "target_user_id": user_id, "status": "approved"})
+    mine = user_id == current_user["id"]
+    return await _tree_payload(
+        current_user, user_id, _center_of(members), whole_account=True, foreign=not mine,
+        source="own_account" if mine else "linked_account", center_label="Tree owner",
+        link_status=None if mine else "linked",
+        highlight_member_id=(link or {}).get("target_member_id"), account_user_id=user_id)
 
-    # the person to highlight with the ROOT badge is the LOGGED-IN USER wherever he or she appears
-    if foreign:
-        marked, display = False, []
-        for m in subset:
-            hit = (not marked) and _is_mobile(current_user.get("mobile")) and m.get("mobile") == current_user["mobile"]
-            marked = marked or hit
-            display.append({**m, "is_self": hit})
-    else:
-        display = [dict(m) for m in subset]           # the real is_self flag of the viewer's own account
 
-    # the layout only needs to know which person is the CENTRE of this view
-    layout = compute_layout([{**m, "is_self": m["id"] == center_id} for m in subset])
-    nodes, edges = _serialize(display, layout)
-    for n, m in zip(nodes, display):
-        n["label"] = ("★ " if m["is_self"] else "") + f"{m['first_name']}\n{m['last_name']}".strip()
-        n["borderWidth"] = 4 if m["is_self"] else 2
-        if foreign:                                    # someone else's account: share names only, not contact details
-            n["profile"] = {"first_name": m["first_name"], "last_name": m["last_name"], "gender": m["gender"],
-                            "occupation": m["occupation"], "status": m["status"],
-                            "city": m["city"], "state": m["state"]}
+# ══════════════════════════════════════════════════════════════
+# LINK REQUESTS  (consent)
+# ══════════════════════════════════════════════════════════════
+class LinkRequestBody(BaseModel):
+    member_id: str
+    mobile: Optional[str] = None
 
-    main_root = await members_col.find_one({"user_id": viewer_id, "is_self": True})
-    return {
-        "root_id":       center_id,                    # centre of THIS view
-        "main_root_id":  str(main_root["_id"]) if main_root else None,
-        "source":        source,                       # own_account | linked_account
-        "link_status":   link_status,
-        "center_label":  center_label,
-        "notice":        notice,
-        "nodes":         nodes,
-        "edges":         edges,
-        "generations":   layout["generations"],
-        "total_members": len(subset),
-        "has_relations": len(subset) > 1,
+
+class DecisionBody(BaseModel):
+    action: Literal["allow", "decline", "revoke"]
+    member_id: Optional[str] = None
+
+
+@router.post("/links/request")
+async def request_link(body: LinkRequestBody, current_user: dict = Depends(get_current_user)):
+    """
+    Ask the registered account behind one of MY members to share its tree.
+    The account is found by its mobile number (the one saved on the record, or the one typed here);
+    the link itself stores that account's unique user id.
+    """
+    if not ObjectId.is_valid(body.member_id):
+        raise HTTPException(status_code=400, detail="Invalid member id")
+    doc = await get_members_collection().find_one({"_id": ObjectId(body.member_id), "user_id": current_user["id"]})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Member not found in your family tree")
+    if doc.get("is_self"):
+        raise HTTPException(status_code=400, detail="That is you — your tree is already the main tree")
+
+    mobile = body.mobile or doc.get("mobile")
+    if not is_mobile(mobile):
+        raise HTTPException(status_code=400, detail="Enter the person's 10-digit registered mobile number")
+    if mobile == current_user.get("mobile"):
+        raise HTTPException(status_code=400, detail="That is your own mobile number")
+    target = await get_users_collection().find_one({"mobile": mobile, "is_verified": True})
+    if not target:
+        raise HTTPException(status_code=404, detail="No registered account uses this mobile number")
+    target_id = str(target["_id"])
+
+    links = links_collection()
+    now = datetime.utcnow()
+    approved_before = await links.find_one(
+        {"viewer_user_id": current_user["id"], "target_user_id": target_id, "status": "approved"})
+    listed = await listed_in_account(current_user, target_id)
+    status = "approved" if (approved_before or listed) else "pending"
+    fields = {
+        "target_user_id": target_id, "status": status, "decided_at": now if status == "approved" else None,
+        "target_member_id": (approved_before or {}).get("target_member_id") or (str(listed["_id"]) if listed else None),
     }
+    await links.update_one(
+        {"viewer_user_id": current_user["id"], "viewer_member_id": body.member_id},
+        {"$set": fields, "$setOnInsert": {"created_at": now}},
+        upsert=True)
+    return {"status": status, "account_user_id": target_id if status == "approved" else None}
 
 
+@router.get("/links/incoming")
+async def incoming_links(current_user: dict = Depends(get_current_user)):
+    """Requests addressed to ME, plus who I already share my tree with."""
+    await ensure_self_member(current_user)
+    mine = await _load_members(current_user["id"])
+    out = []
+    async for link in links_collection().find({"target_user_id": current_user["id"]}).sort("created_at", -1):
+        requester = await user_by_id(link["viewer_user_id"])
+        if not requester:
+            continue
+        listed_as = None
+        try:
+            rec = await get_members_collection().find_one({"_id": ObjectId(link["viewer_member_id"])})
+            listed_as = _full_name(rec) if rec else None
+        except Exception:
+            pass
+        suggested = next((m["id"] for m in mine if m.get("mobile") and m["mobile"] == requester.get("mobile")), None)
+        out.append({
+            "link_id": str(link["_id"]), "status": link["status"],
+            "requester_name": requester.get("full_name") or "A family member",
+            "requester_hint": "••••••" + (requester.get("mobile") or "")[-4:],
+            "listed_as": listed_as,
+            "target_member_id": link.get("target_member_id") or suggested,
+        })
+    return {"requests": out, "my_members": [{"id": m["id"], "name": _full_name(m), "is_self": m["is_self"]} for m in mine]}
+
+
+@router.post("/links/{link_id}/decide")
+async def decide_link(link_id: str, body: DecisionBody, current_user: dict = Depends(get_current_user)):
+    """Only the account the request is ADDRESSED TO can allow, decline or stop sharing."""
+    if not ObjectId.is_valid(link_id):
+        raise HTTPException(status_code=400, detail="Invalid link id")
+    links = links_collection()
+    link = await links.find_one({"_id": ObjectId(link_id), "target_user_id": current_user["id"]})
+    if not link:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    update = {"decided_at": datetime.utcnow()}
+    if body.action == "allow":
+        member_id = body.member_id
+        if member_id:
+            if not ObjectId.is_valid(member_id) or not await get_members_collection().find_one(
+                    {"_id": ObjectId(member_id), "user_id": current_user["id"]}):
+                raise HTTPException(status_code=400, detail="That member is not in your tree")
+        update.update({"status": "approved", "target_member_id": member_id})
+    else:
+        update["status"] = "declined" if body.action == "decline" else "revoked"
+
+    # one decision covers every card the requester linked to this account
+    await links.update_many(
+        {"viewer_user_id": link["viewer_user_id"], "target_user_id": current_user["id"]}, {"$set": update})
+    return {"status": update["status"]}
+
+
+# ══════════════════════════════════════════════════════════════
+# STATS
+# ══════════════════════════════════════════════════════════════
 @router.get("/stats")
 async def get_tree_stats(current_user: dict = Depends(get_current_user)):
     """Dashboard statistics (generations is computed from the real tree)."""

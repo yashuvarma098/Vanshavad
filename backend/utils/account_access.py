@@ -1,62 +1,96 @@
 """
-utils/account_access.py   (NEW FILE)
+utils/account_access.py   (REPLACED)
 ────────────────────────────────────
-Finds the REAL account that a family member stands for, and decides whether the
-logged-in user may read that account's tree.
+Maps a family member to the REAL registered account it stands for — by that account's
+unique MongoDB user id — and decides whether the logged-in user may read that account.
 
-HOW THE DATABASE IS ORGANISED
-    users    one document per registered account (mobile, full_name ...)
-    members  one document per person; members.user_id = the account that owns it
-             every account's own record has is_self = True
+DATABASE
+    users          one document per account              (_id  = the unique user id)
+    members        one document per person               (user_id = the account that owns it)
+    account_links  NEW: one document per link request    (created on first use, no migration)
 
-    Shyamkumar can therefore exist TWICE:
-      • as a member record inside Ramkumar's account  (members.user_id = Ramkumar's account)
-      • as his own account, with his own tree         (users.mobile = Shyamkumar's mobile)
+        viewer_user_id    account that wants to look      (Ram Kumar's user id)
+        viewer_member_id  the card that was clicked        (Priya, inside Ram Kumar's tree)
+        target_user_id    the registered account           (Priya's own user id)   ← the mapping
+        target_member_id  which member of the TARGET's tree is the viewer (for the ROOT badge)
+        status            pending | approved | declined | revoked
 
-THE ONLY LINK between the two is the MOBILE NUMBER:
-    member.mobile (inside Ramkumar's tree)  ==  users.mobile (Shyamkumar's account)
-
-PRIVACY RULE — an account's tree is shown to another user ONLY when that account
-already lists the viewer (a member record carrying the viewer's mobile number).
-Without that rule anyone could type a stranger's mobile number into a member record
-and read the stranger's family.  The same rule decides whom the viewer is highlighted as.
+PRIVACY — another account's tree is readable ONLY when its owner has consented:
+    • an APPROVED link: the owner clicked "Allow" in her own account, or
+    • the owner's tree already lists the viewer (a member carrying the viewer's mobile number)
+An explicit "declined" / "revoked" always wins.  Nothing is shared by default, typing someone's
+mobile number into a record gives no access, and only the owner can approve a request.
 """
 
-from config.database import get_members_collection, get_users_collection
+from bson import ObjectId
+
+from config.database import get_database, get_members_collection, get_users_collection
 
 
-def _is_mobile(value) -> bool:
+def links_collection():
+    return get_database()["account_links"]
+
+
+def is_mobile(value) -> bool:
     return isinstance(value, str) and len(value) == 10 and value.isdigit()
+
+
+async def user_by_id(user_id):
+    try:
+        return await get_users_collection().find_one({"_id": ObjectId(user_id)})
+    except Exception:
+        return None
+
+
+async def listed_in_account(viewer: dict, owner_id: str):
+    """The owner's tree already contains a member with the viewer's mobile number (implicit consent)."""
+    if not is_mobile(viewer.get("mobile")):
+        return None
+    return await get_members_collection().find_one({"user_id": owner_id, "mobile": viewer["mobile"]})
 
 
 async def authorized_for_account(viewer: dict, owner_id: str) -> bool:
     """May `viewer` read the tree of account `owner_id`?"""
     if owner_id == viewer["id"]:
         return True
-    if not _is_mobile(viewer.get("mobile")):
-        return False
-    listed = await get_members_collection().find_one(
-        {"user_id": owner_id, "mobile": viewer["mobile"]}
-    )
-    return listed is not None
+    links = links_collection()
+    if await links.find_one({"viewer_user_id": viewer["id"], "target_user_id": owner_id, "status": "approved"}):
+        return True
+    if await links.find_one({"viewer_user_id": viewer["id"], "target_user_id": owner_id,
+                             "status": {"$in": ["declined", "revoked"]}}):
+        return False                                   # an explicit "no" beats everything else
+    return await listed_in_account(viewer, owner_id) is not None
 
 
-async def linked_account_for_member(viewer: dict, member: dict):
+async def resolve_account(viewer: dict, member: dict):
     """
-    Which registered account does `member` (a record in the viewer's own tree) stand for?
+    Which registered account does `member` (a raw record of the viewer's own tree) stand for?
 
-    Returns (status, user_document_or_None):
-        "no_mobile"        the record has no mobile number, so no account can be matched
-        "no_account"       nobody is registered with that number
-        "not_acknowledged" an account exists but it does not list the viewer → not shown
-        "linked"           the account exists and lists the viewer → its own tree may be opened
+    Returns (status, target_user_document, link_document):
+        linked            account found AND it consented     → its own tree can be opened
+        pending           a request was sent, not answered yet
+        declined          the owner said no (or stopped sharing)
+        not_acknowledged  an account exists (found by the record's mobile) but nothing is allowed yet
+        no_mobile         no mobile on the record and no link made
+        no_account        nobody is registered with that mobile
     """
+    link = await links_collection().find_one(
+        {"viewer_user_id": viewer["id"], "viewer_member_id": str(member["_id"])})
+    if link:
+        target = await user_by_id(link["target_user_id"])
+        if target:
+            if link["status"] == "approved":
+                return "linked", target, link
+            if link["status"] == "pending":
+                return "pending", target, link
+            return "declined", target, link
+
     mobile = member.get("mobile")
-    if not _is_mobile(mobile):
-        return "no_mobile", None
-    user = await get_users_collection().find_one({"mobile": mobile, "is_verified": True})
-    if not user or str(user["_id"]) == viewer["id"]:
-        return "no_account", None
-    if not await authorized_for_account(viewer, str(user["_id"])):
-        return "not_acknowledged", user
-    return "linked", user
+    if not is_mobile(mobile):
+        return "no_mobile", None, None
+    target = await get_users_collection().find_one({"mobile": mobile, "is_verified": True})
+    if not target or str(target["_id"]) == viewer["id"]:
+        return "no_account", None, None
+    if await listed_in_account(viewer, str(target["_id"])):
+        return "linked", target, None
+    return "not_acknowledged", target, None

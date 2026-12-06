@@ -136,6 +136,33 @@ export const getMemberFamilyTree = async (memberId) => {
   return res.data;
 };
 
+/**
+ * A registered account's actual tree, fetched by its unique user id (users._id).
+ * GET /api/tree/account/{user_id}  — only if that account has allowed you.
+ */
+export const getAccountTree = async (userId) => {
+  const res = await API.get(`/tree/account/${userId}`);
+  return res.data;
+};
+
+/** Ask the registered account behind one of YOUR members to share its tree. */
+export const requestAccountLink = async (memberId, mobile) => {
+  const res = await API.post('/tree/links/request', { member_id: memberId, mobile: mobile || null });
+  return res.data;
+};
+
+/** Requests addressed to ME (and who I already share with). */
+export const getIncomingLinks = async () => {
+  const res = await API.get('/tree/links/incoming');
+  return res.data;
+};
+
+/** action: 'allow' | 'decline' | 'revoke'.  memberId (optional): which of MY members is the requester. */
+export const decideAccountLink = async (linkId, action, memberId) => {
+  const res = await API.post(`/tree/links/${linkId}/decide`, { action, member_id: memberId || null });
+  return res.data;
+};
+
 // ══ PHOTOS ════════════════════════════════════════════════════
 
 export const uploadPhoto = async (memberId, file) => {

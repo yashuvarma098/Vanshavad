@@ -34,6 +34,7 @@ import React, {
 } from 'react';
 import {
   getFamilyTree, getMemberFamilyTree, getMember, getPhotoUrl, linkRelationship,
+  requestAccountLink, getIncomingLinks, decideAccountLink,
 } from '../api/services';
 import { layoutFamily } from '../utils/familyLayout';
 
@@ -422,6 +423,7 @@ export default function FamilyTree({ onNavigate }) {
   const [panelLoading, setPanelLoading] = useState(false);
   const [reloadTick,   setReloadTick]   = useState(0);
   const [zoom,         setZoom]         = useState(1);
+  const [incoming,     setIncoming]     = useState(null);   // requests addressed to ME
 
   trailRef.current = trail;
 
@@ -499,6 +501,13 @@ export default function FamilyTree({ onNavigate }) {
   }, []);
 
   useEffect(() => { loadTree(false); }, [loadTree]);
+
+  // requests other accounts have sent ME (re-read after every reload / decision)
+  useEffect(() => {
+    let alive = true;
+    getIncomingLinks().then((d) => { if (alive) setIncoming(d); }).catch(() => { if (alive) setIncoming(null); });
+    return () => { alive = false; };
+  }, [reloadTick]);
 
   // live update: refetch when the user returns to this tab (e.g. after adding a member)
   useEffect(() => {
@@ -651,6 +660,10 @@ export default function FamilyTree({ onNavigate }) {
         </div>
       </div>
 
+      {!inMemberView && incoming && incoming.requests.some((r) => r.status === 'pending' || r.status === 'approved') && (
+        <IncomingRequests data={incoming} onChanged={() => loadTree(false)} />
+      )}
+
       <div style={styles.body}>
         {/* Tree */}
         <div style={styles.treeWrap}>
@@ -734,6 +747,16 @@ export default function FamilyTree({ onNavigate }) {
                   person={panelMember}
                   rootId={mainRootId}
                   onLinked={() => loadTree(false)}
+                />
+              )}
+              {inMemberView && viewData.source === 'own_account' &&
+                ['not_acknowledged', 'no_mobile', 'no_account', 'declined', 'pending'].includes(viewData.link_status) && (
+                <AccountLinkBox
+                  key={`acct-${viewData.root_id}-${viewData.link_status}`}
+                  memberId={viewData.root_id}
+                  name={focusName}
+                  status={viewData.link_status}
+                  onDone={() => loadTree(false)}
                 />
               )}
               <AttachGrandparent
@@ -870,6 +893,152 @@ function LinkToYou({ person, rootId, onLinked }) {
       >
         {busy ? 'Linking…' : 'Link to you'}
       </button>
+    </div>
+  );
+}
+
+// ── Ask the REGISTERED ACCOUNT behind a member to share its tree ───────────────────────
+function AccountLinkBox({ memberId, name, status, onDone }) {
+  const first = (name || 'this person').split(' ')[0];
+  const needsMobile = status === 'no_mobile' || status === 'no_account';
+  const [mobile, setMobile] = useState('');
+  const [busy, setBusy]     = useState(false);
+  const [msg, setMsg]       = useState(null);
+
+  const send = async () => {
+    if (needsMobile && !/^\d{10}$/.test(mobile)) {
+      setMsg({ ok: false, text: `Enter ${first}'s 10-digit registered mobile number.` });
+      return;
+    }
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await requestAccountLink(memberId, needsMobile ? mobile : undefined);
+      setMsg({ ok: true, text: r.status === 'approved' ? 'Linked! Opening their tree…'
+        : `Request sent. ${first} will see it in their own account and can allow it.` });
+      onDone();
+    } catch (err) {
+      const d = err.response?.data?.detail;
+      setMsg({ ok: false, text: typeof d === 'string' ? d : 'Could not send the request. Please try again.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (status === 'pending') {
+    return (
+      <div style={styles.linkBox}>
+        <div style={{ fontWeight: 600, color: '#0D2B55', fontSize: '13px', marginBottom: '4px' }}>
+          Waiting for {first} to allow it
+        </div>
+        <p style={{ fontSize: '12px', color: '#6B7280', lineHeight: 1.6, margin: 0 }}>
+          Your request was sent. When {first} allows it from their own account, their family tree opens here.
+        </p>
+        <button style={{ ...styles.linkBtn, background: '#fff', color: '#0D2B55', border: '1px solid #0D2B55' }}
+          onClick={onDone}>Check again</button>
+      </div>
+    );
+  }
+  return (
+    <div style={styles.linkBox}>
+      <div style={{ fontWeight: 600, color: '#0D2B55', fontSize: '13px', marginBottom: '4px' }}>
+        Open {first}'s own family tree
+      </div>
+      <p style={{ fontSize: '12px', color: '#6B7280', lineHeight: 1.6, margin: '0 0 10px' }}>
+        {status === 'declined'
+          ? `${first} has not allowed access. You can send a new request.`
+          : `${first} must allow it first. Your request appears in their own account.`}
+      </p>
+      {needsMobile && (
+        <>
+          <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#374151', marginBottom: '4px' }}>
+            {first}'s registered mobile number
+          </label>
+          <input
+            value={mobile}
+            inputMode="numeric"
+            maxLength={10}
+            placeholder="10-digit mobile"
+            onChange={(e) => setMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
+            style={styles.linkSelect}
+          />
+        </>
+      )}
+      {msg && <div style={{ fontSize: '12px', margin: '8px 0 0', color: msg.ok ? '#065F46' : '#DC2626' }}>{msg.text}</div>}
+      <button onClick={send} disabled={busy} style={{ ...styles.linkBtn, opacity: busy ? 0.6 : 1 }}>
+        {busy ? 'Sending…' : 'Send request'}
+      </button>
+    </div>
+  );
+}
+
+// ── Requests addressed to ME: allow / decline / stop sharing ───────────────────────────
+function IncomingRequests({ data, onChanged }) {
+  const [picked, setPicked] = useState({});
+  const [busyId, setBusyId] = useState(null);
+  const [error, setError]   = useState('');
+
+  const decide = async (r, action) => {
+    setBusyId(r.link_id);
+    setError('');
+    try {
+      await decideAccountLink(r.link_id, action, action === 'allow' ? (picked[r.link_id] ?? r.target_member_id) : undefined);
+      onChanged();
+    } catch (err) {
+      const d = err.response?.data?.detail;
+      setError(typeof d === 'string' ? d : 'Could not save your choice. Please try again.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // one row per requesting account
+  const seen = new Set();
+  const rows = data.requests.filter((r) => {
+    const key = `${r.requester_name}|${r.requester_hint}|${r.status}`;
+    if (seen.has(key) || !(r.status === 'pending' || r.status === 'approved')) return false;
+    seen.add(key);
+    return true;
+  });
+
+  return (
+    <div style={styles.requestsBar} role="region" aria-label="Family tree requests">
+      {rows.map((r) => (
+        <div key={r.link_id} style={styles.requestRow}>
+          {r.status === 'pending' ? (
+            <>
+              <div style={{ flex: 1, minWidth: '260px' }}>
+                <strong>{r.requester_name}</strong> ({r.requester_hint}) lists you
+                {r.listed_as ? <> as <strong>{r.listed_as}</strong></> : null} and asks to view your family tree.
+                <div style={{ fontSize: '12px', color: '#6B7280', marginTop: '2px' }}>
+                  Only names, gender, work and place are shared — never phone numbers or dates of birth.
+                </div>
+              </div>
+              <label style={{ fontSize: '12px', color: '#374151' }}>
+                Which of your members is {r.requester_name.split(' ')[0]}?{' '}
+                <select
+                  value={picked[r.link_id] ?? r.target_member_id ?? ''}
+                  onChange={(e) => setPicked({ ...picked, [r.link_id]: e.target.value })}
+                  style={{ ...styles.linkSelect, width: 'auto', padding: '5px 8px' }}
+                >
+                  <option value="">Not in my tree</option>
+                  {data.my_members.map((m) => <option key={m.id} value={m.id}>{m.name}{m.is_self ? ' (you)' : ''}</option>)}
+                </select>
+              </label>
+              <button style={styles.reqAllow} disabled={busyId === r.link_id} onClick={() => decide(r, 'allow')}>Allow</button>
+              <button style={styles.reqDecline} disabled={busyId === r.link_id} onClick={() => decide(r, 'decline')}>Decline</button>
+            </>
+          ) : (
+            <>
+              <div style={{ flex: 1 }}>
+                Sharing your family tree with <strong>{r.requester_name}</strong>.
+              </div>
+              <button style={styles.reqDecline} disabled={busyId === r.link_id} onClick={() => decide(r, 'revoke')}>Stop sharing</button>
+            </>
+          )}
+        </div>
+      ))}
+      {error && <div style={{ color: '#DC2626', fontSize: '12px', marginTop: '6px' }}>{error}</div>}
     </div>
   );
 }
@@ -1013,6 +1182,10 @@ const styles = {
   linkBtn:    { width: '100%', marginTop: '10px', padding: '10px', background: '#0D2B55', color: '#fff', border: 'none', borderRadius: '8px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' },
   backBtn:    { display: 'inline-flex', alignItems: 'center', gap: '6px', marginBottom: '8px', padding: '6px 12px', background: '#fff', color: '#0D2B55', border: '1.5px solid #0D2B55', borderRadius: '8px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' },
   notice:     { margin: '8px 0 0', maxWidth: '640px', padding: '8px 12px', background: '#EFF6FF', border: '1px solid #BFDBFE', color: '#1D4ED8', borderRadius: '8px', fontSize: '12px', lineHeight: 1.5 },
+  requestsBar:{ padding: '10px 24px', background: '#EFF6FF', borderBottom: '1px solid #BFDBFE', color: '#1E3A8A', fontSize: '13px' },
+  requestRow: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', padding: '4px 0' },
+  reqAllow:   { padding: '7px 16px', background: '#1A7A4C', color: '#fff', border: 'none', borderRadius: '8px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' },
+  reqDecline: { padding: '7px 16px', background: '#fff', color: '#374151', border: '1px solid #D1D5DB', borderRadius: '8px', fontSize: '13px', cursor: 'pointer', fontFamily: 'inherit' },
   crumbs:     { marginTop: '6px', fontSize: '12px', color: '#9CA3AF' },
   crumbBtn:   { background: 'none', border: 'none', padding: 0, color: '#0D2B55', fontSize: '12px', fontFamily: 'inherit', cursor: 'pointer', textDecoration: 'underline' },
   loadingOverlay: { position: 'absolute', top: 16, left: 16, right: 16, bottom: 16, borderRadius: '12px', background: 'rgba(255,255,255,0.82)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', zIndex: 5 },
