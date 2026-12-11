@@ -49,6 +49,8 @@ DEMO_AADHAAR_DB = {
     "456789012345": {"name": "Sunil Sharma",    "dob": "1968-06-14"},
     "567890123456": {"name": "Priya Sharma",    "dob": "1972-10-18"},
     "678901234567": {"name": "Rohit Sharma",    "dob": "1995-03-14"},
+    "452684588554": {"name": "Meera Sharma",    "dob": "1999-12-08"},
+    "789012345678": {"name": "Ravindra Jogelar", "dob": "1979-06-24"},
 }
 
 

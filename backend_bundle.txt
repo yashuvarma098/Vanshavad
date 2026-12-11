@@ -1,0 +1,2651 @@
+===== main.py ===== 
+"""
+main.py
+───────
+FastAPI application entry point.
+
+This file:
+1. Creates the FastAPI app instance
+2. Configures CORS (allows React frontend to call the API)
+3. Registers all routers (auth, members, tree, photos, certificates)
+4. Connects to MongoDB on startup
+5. Closes MongoDB on shutdown
+6. Provides a health check endpoint
+
+Run with:
+    uvicorn main:app --reload --port 8000
+
+API docs available at:
+    http://localhost:8000/docs      ← Swagger UI
+    http://localhost:8000/redoc     ← ReDoc
+"""
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from config.database import connect_db, close_db
+from config.settings import FRONTEND_URL, APP_NAME
+from routes.auth         import router as auth_router
+from routes.members      import router as members_router
+from routes.tree         import router as tree_router
+from routes.photos       import router as photos_router
+from routes.certificates import router as certificates_router
+
+
+# ── Create FastAPI app ────────────────────────────────────────
+app = FastAPI(
+    title=APP_NAME,
+    description="Digital Vanshavali Certificate & Family Tree Management System API",
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+
+
+# ── CORS Middleware ───────────────────────────────────────────
+# Allows the React frontend (localhost:3000 or Vercel URL)
+# to make requests to this FastAPI backend.
+# Without this, browsers block cross-origin API requests.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        FRONTEND_URL,
+        "http://localhost:3000",
+        "https://*.vercel.app",      # Vercel deployment
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],             # GET, POST, PUT, DELETE etc.
+    allow_headers=["*"],             # Authorization, Content-Type etc.
+)
+
+
+# ── Startup & Shutdown Events ─────────────────────────────────
+@app.on_event("startup")
+async def startup():
+    """Called when the server starts — connects to MongoDB."""
+    await connect_db()
+    print(f"🚀 {APP_NAME} API started")
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    """Called when the server shuts down — closes DB connection."""
+    await close_db()
+    print(f"🛑 {APP_NAME} API stopped")
+
+
+# ── Register all routers ──────────────────────────────────────
+app.include_router(auth_router)          # /api/auth/*
+app.include_router(members_router)       # /api/members/*
+app.include_router(tree_router)          # /api/tree/*
+app.include_router(photos_router)        # /api/photos/*
+app.include_router(certificates_router)  # /api/certificate/*
+
+
+# ── Health check endpoint ─────────────────────────────────────
+@app.get("/", tags=["Health"])
+async def root():
+    """
+    Health check — confirms the API is running.
+    Response: { "status": "ok", "app": "Vanshavad", "version": "1.0.0" }
+    """
+    return {
+        "status":  "ok",
+        "app":     APP_NAME,
+        "version": "1.0.0",
+        "message": "Vanshavad API is running",
+    }
+
+
+@app.get("/health", tags=["Health"])
+async def health():
+    return {"status": "healthy"}===== config\database.py ===== 
+"""
+config/database.py
+──────────────────
+MongoDB Atlas connection using Motor (async driver).
+
+ADDED: ensure_indexes() called on startup.
+  - Drops any bad unique indexes (email_1, mobile_1 with unique=True)
+  - Creates correct indexes fresh
+  - Prevents E11000 duplicate key errors on null fields
+"""
+
+import os
+import logging
+from motor.motor_asyncio import AsyncIOMotorClient
+from dotenv import load_dotenv
+
+load_dotenv()
+
+MONGODB_URL   = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+DATABASE_NAME = os.getenv("DATABASE_NAME", "vanshavad")
+
+logger = logging.getLogger(__name__)
+client: AsyncIOMotorClient = None
+
+
+async def connect_db():
+    """Called on app startup — connects to MongoDB and fixes indexes."""
+    global client
+    client = AsyncIOMotorClient(MONGODB_URL)
+    print(f"✅ Connected to MongoDB — database: {DATABASE_NAME}")
+    await ensure_indexes()
+
+
+async def close_db():
+    """Called on app shutdown — closes the connection."""
+    global client
+    if client:
+        client.close()
+        print("🔌 MongoDB connection closed")
+
+
+def get_database():
+    return client[DATABASE_NAME]
+
+
+def get_users_collection():
+    return get_database()["users"]
+
+def get_members_collection():
+    return get_database()["members"]
+
+def get_otps_collection():
+    return get_database()["otps"]
+
+def get_certificates_collection():
+    return get_database()["certificates"]
+
+
+async def ensure_indexes():
+    """
+    Drops bad indexes and creates correct ones on startup.
+
+    WHY THIS IS NEEDED:
+    MongoDB Atlas may have auto-created a unique index on 'email'
+    from a previous schema version. Since our registration form
+    does not collect email, every user gets email=None, and
+    MongoDB rejects the second None as a duplicate key (E11000).
+
+    This function:
+    1. Drops email_1 unique index if present
+    2. Drops mobile_1 unique index if present
+    3. Creates correct indexes:
+       - mobile: unique=True, sparse=True
+         (sparse=True means documents without mobile are ignored)
+       - otps.mobile: unique=True, sparse=True
+       - otps.expires_at: TTL index (auto-deletes expired OTPs)
+    """
+    db = get_database()
+
+    # ── Users collection ──────────────────────────────────────
+    users = db["users"]
+
+    # Drop bad email unique index
+    try:
+        await users.drop_index("email_1")
+        logger.warning("Dropped bad unique index: users.email_1")
+    except Exception:
+        pass   # index didn't exist — fine
+
+    # Drop old mobile unique index (we recreate it with sparse=True)
+    try:
+        await users.drop_index("mobile_1")
+        logger.info("Dropped old mobile_1 index for recreation")
+    except Exception:
+        pass
+
+    # Create correct mobile index: unique but sparse
+    # sparse=True: documents without a mobile field are excluded
+    # This prevents issues if any document has mobile=None
+    await users.create_index(
+        "mobile",
+        unique=True,
+        sparse=True,
+        background=True,
+        name="mobile_unique_sparse"
+    )
+    logger.info("✅ Created users.mobile_unique_sparse index")
+
+    # ── OTPs collection ───────────────────────────────────────
+    otps = db["otps"]
+
+    # Unique index on mobile (one active OTP per mobile)
+    try:
+        await otps.drop_index("mobile_1")
+    except Exception:
+        pass
+
+    await otps.create_index(
+        "mobile",
+        unique=True,
+        sparse=True,
+        background=True,
+        name="otp_mobile_unique"
+    )
+    logger.info("✅ Created otps.mobile_unique index")
+
+    # TTL index: auto-delete OTP documents 10 minutes after expires_at
+    # This keeps the otps collection clean automatically
+    try:
+        await otps.drop_index("expires_at_1")
+    except Exception:
+        pass
+
+    await otps.create_index(
+        "expires_at",
+        expireAfterSeconds=600,   # delete 10 min after expires_at
+        background=True,
+        name="otp_ttl"
+    )
+    logger.info("✅ Created otps.expires_at TTL index")
+
+    # ── Members collection ────────────────────────────────────
+    members = db["members"]
+
+    # Index on user_id for fast per-user queries
+    await members.create_index(
+        "user_id",
+        background=True,
+        name="member_user_id"
+    )
+
+    # Text index for search (first_name, last_name, city, occupation)
+    try:
+        await members.drop_index("member_text_search")
+    except Exception:
+        pass
+
+    await members.create_index(
+        [
+            ("first_name", "text"),
+            ("last_name",  "text"),
+            ("city",       "text"),
+            ("occupation", "text"),
+        ],
+        name="member_text_search",
+        background=True,
+    )
+    logger.info("✅ Created members text search index")
+
+    logger.info("✅ All MongoDB indexes verified and correct")===== config\settings.py ===== 
+"""
+settings.py — reads all .env variables into typed constants.
+"""
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
+APP_NAME = os.getenv("APP_NAME", "Vanshavad")
+APP_ENV  = os.getenv("APP_ENV", "development")   # development | production
+
+MONGODB_URL   = os.getenv("MONGODB_URL", "       ")
+DATABASE_NAME = os.getenv("DATABASE_NAME", "      ")
+
+SECRET_KEY                  = os.getenv("SECRET_KEY", "changeme")
+ALGORITHM                   = os.getenv("ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 1440))
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+
+SMS_PROVIDER        = os.getenv("SMS_PROVIDER", "fast2sms")
+FAST2SMS_API_KEY    = os.getenv("FAST2SMS_API_KEY", "")
+TWILIO_ACCOUNT_SID  = os.getenv("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN   = os.getenv("TWILIO_AUTH_TOKEN", "")
+TWILIO_FROM_NUMBER  = os.getenv("TWILIO_FROM_NUMBER", "")
+
+OTP_EXPIRE_MINUTES          = int(os.getenv("OTP_EXPIRE_MINUTES", 5))
+OTP_RESEND_COOLDOWN_SECONDS = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", 30))
+OTP_MAX_ATTEMPTS            = int(os.getenv("OTP_MAX_ATTEMPTS", 3))===== models\schemas.py ===== 
+"""
+models/schemas.py — All Pydantic request/response models.
+Added: RegisterRequest, AadhaarVerifyRequest, ResendOTPRequest, OTPStatusResponse
+"""
+
+from pydantic import BaseModel, Field, EmailStr
+from typing import Optional, List
+from datetime import datetime
+from enum import Enum
+
+
+class GenderEnum(str, Enum):
+    male   = "Male"
+    female = "Female"
+    other  = "Other"
+
+class StatusEnum(str, Enum):
+    unmarried = "Unmarried"
+    married   = "Married"
+    widowed   = "Widowed"
+    divorced  = "Divorced"
+
+class RelationEnum(str, Enum):
+    son           = "Son"
+    daughter      = "Daughter"
+    father        = "Father"
+    mother        = "Mother"
+    spouse        = "Spouse"
+    brother       = "Brother"
+    sister        = "Sister"
+    grandfather   = "Grandfather"
+    grandmother   = "Grandmother"
+    grandson      = "Grandson"
+    granddaughter = "Granddaughter"
+    uncle         = "Uncle"
+    aunt          = "Aunt"
+    nephew        = "Nephew"
+    niece         = "Niece"
+
+
+# ══ AUTH ══════════════════════════════════════════════════════
+
+class SendOTPRequest(BaseModel):
+    mobile: str = Field(..., min_length=10, max_length=10,
+                        pattern=r"^\d{10}$",
+                        description="10-digit Indian mobile number")
+
+class ResendOTPRequest(BaseModel):
+    mobile: str = Field(..., min_length=10, max_length=10, pattern=r"^\d{10}$")
+
+class VerifyOTPRequest(BaseModel):
+    mobile: str = Field(..., min_length=10, max_length=10)
+    otp:    str = Field(..., min_length=6,  max_length=6)
+
+class RegisterRequest(BaseModel):
+    """Registration — full details collected before OTP."""
+    mobile:      str = Field(..., min_length=10, max_length=10, pattern=r"^\d{10}$")
+    full_name:   str = Field(..., min_length=2, max_length=100)
+    family_name: str = Field(..., min_length=2, max_length=50)
+    head_name:   str = Field(..., min_length=2, max_length=100)
+    aadhaar_ref: Optional[str] = None   # demo verification reference
+    gender:      Optional[GenderEnum] = None   # used for the auto-created root member
+    dob:         Optional[str] = None          # YYYY-MM-DD, from the identity step
+
+class AadhaarVerifyRequest(BaseModel):
+    """Demo Aadhaar identity verification (synthetic data only)."""
+    aadhaar_number: str = Field(..., min_length=12, max_length=12, pattern=r"^\d{12}$")
+    full_name:      str
+    dob:            str   # YYYY-MM-DD
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type:   str = "bearer"
+    user_id:      str
+    mobile:       str
+    full_name:    Optional[str] = None
+    family_name:  Optional[str] = None
+    is_new_user:  bool = False
+
+class OTPStatusResponse(BaseModel):
+    can_resend:   bool
+    wait_seconds: int
+    expired:      bool
+    resend_count: int
+
+class UserCreate(BaseModel):
+    mobile:      str
+    family_name: str = Field(..., min_length=2, max_length=50)
+    head_name:   str = Field(..., min_length=2, max_length=100)
+
+class UserResponse(BaseModel):
+    id:          str
+    mobile:      str
+    full_name:   Optional[str]
+    family_name: Optional[str]
+    head_name:   Optional[str]
+    is_verified: bool = False
+    created_at:  datetime
+
+
+# ══ MEMBERS ═══════════════════════════════════════════════════
+
+class MemberCreate(BaseModel):
+    first_name:  str        = Field(..., min_length=1, max_length=50)
+    last_name:   str        = Field(..., min_length=1, max_length=50)
+    gender:      GenderEnum
+    dob:         str
+    mobile:      Optional[str]      = None
+    email:       Optional[EmailStr] = None
+    occupation:  Optional[str]      = None
+    status:      StatusEnum
+    city:        Optional[str]      = None
+    state:       Optional[str]      = None
+    notes:       Optional[str]      = None
+    relation:    Optional[RelationEnum] = None
+    related_to:  Optional[str]          = None
+
+class MemberUpdate(BaseModel):
+    first_name:  Optional[str]        = None
+    last_name:   Optional[str]        = None
+    gender:      Optional[GenderEnum] = None
+    dob:         Optional[str]        = None
+    mobile:      Optional[str]        = None
+    email:       Optional[EmailStr]   = None
+    occupation:  Optional[str]        = None
+    status:      Optional[StatusEnum] = None
+    city:        Optional[str]        = None
+    state:       Optional[str]        = None
+    notes:       Optional[str]        = None
+
+class RelationshipCreate(BaseModel):
+    from_member_id: str
+    to_member_id:   str
+    relation_type:  RelationEnum
+
+class MemberResponse(BaseModel):
+    id:          str
+    first_name:  str
+    last_name:   str
+    gender:      str
+    dob:         str
+    mobile:      Optional[str]
+    email:       Optional[str]
+    occupation:  Optional[str]
+    status:      str
+    city:        Optional[str]
+    state:       Optional[str]
+    notes:       Optional[str]
+    photo_url:   Optional[str]
+    relations:   List[dict] = []
+    user_id:     str
+    is_self:     bool = False        # True for the logged-in user (tree root)
+    created_at:  datetime
+
+class MemberListResponse(BaseModel):
+    members: List[MemberResponse]
+    total:   int
+    page:    int
+    limit:   int
+
+
+# ══ TREE ══════════════════════════════════════════════════════
+
+class CertificateRequest(BaseModel):
+    family_name:    str
+    head_member_id: str = ""
+    generations:    int = Field(3, ge=1, le=6)
+
+
+# ══ COMMON ════════════════════════════════════════════════════
+
+class SuccessResponse(BaseModel):
+    message: str
+    data:    Optional[dict] = None
+
+class ErrorResponse(BaseModel):
+    detail: str===== routes\auth.py ===== 
+"""
+routes/auth.py
+──────────────
+FIXES:
+  1. register() no longer rolls back user on SMS failure in dev mode
+     (dev mode always succeeds anyway after otp_service.py fix)
+  2. Exact error detail from exception now returned to frontend
+     instead of generic "Registration failed"
+  3. send-otp login route returns clearer errors
+  4. All existing endpoints unchanged
+"""
+
+import logging
+from datetime import datetime
+from fastapi import APIRouter, HTTPException, status, Depends, Query
+from bson import ObjectId
+
+from models.schemas import (
+    SendOTPRequest, ResendOTPRequest, VerifyOTPRequest,
+    RegisterRequest, AadhaarVerifyRequest,
+    TokenResponse, UserResponse, OTPStatusResponse, SuccessResponse,
+)
+from config.database import get_users_collection
+from config.settings import APP_ENV
+from utils.auth import (
+    generate_otp, store_otp, verify_otp, get_otp_status,
+    create_access_token, get_current_user, get_dev_otp,
+)
+from utils.otp_service import send_otp_sms
+from utils.self_member import ensure_self_member
+
+router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+logger = logging.getLogger(__name__)
+
+
+def _ser(user: dict) -> dict:
+    user["id"] = str(user["_id"])
+    del user["_id"]
+    return user
+
+
+# ══════════════════════════════════════════════════════════════
+# DEMO AADHAAR (synthetic data only — NOT UIDAI)
+# ══════════════════════════════════════════════════════════════
+
+DEMO_AADHAAR_DB = {
+    "234567890123": {"name": "Ramkumar Sharma", "dob": "1945-01-05"},
+    "345678901234": {"name": "Arvind Sharma",   "dob": "1965-10-30"},
+    "456789012345": {"name": "Sunil Sharma",    "dob": "1968-06-14"},
+    "567890123456": {"name": "Priya Sharma",    "dob": "1972-10-18"},
+    "678901234567": {"name": "Rohit Sharma",    "dob": "1995-03-14"},
+}
+
+
+@router.post("/verify-aadhaar", response_model=SuccessResponse)
+async def verify_aadhaar(body: AadhaarVerifyRequest):
+    """
+    DEMO Aadhaar verification — synthetic data only.
+    NOT connected to UIDAI or any real government database.
+    """
+    record = DEMO_AADHAAR_DB.get(body.aadhaar_number)
+    if not record:
+        raise HTTPException(
+            status_code=400,
+            detail="[DEMO] Aadhaar number not found. Use one of the demo numbers shown on the page."
+        )
+
+    name_match = (
+        body.full_name.strip().lower().replace(" ", "") ==
+        record["name"].lower().replace(" ", "")
+    )
+    dob_match = body.dob == record["dob"]
+
+    if not name_match or not dob_match:
+        raise HTTPException(
+            status_code=400,
+            detail="[DEMO] Name or date of birth does not match the synthetic Aadhaar record."
+        )
+
+    demo_ref = f"DEMO-{body.aadhaar_number[-4:]}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+    return SuccessResponse(
+        message="[DEMO] Identity verified using synthetic data.",
+        data={
+            "verified": True,
+            "demo_ref": demo_ref,
+            "name":     record["name"],
+            "note":     "This is demo verification only. Not connected to UIDAI."
+        }
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# REGISTER
+# ══════════════════════════════════════════════════════════════
+
+@router.post("/register", response_model=SuccessResponse)
+async def register(body: RegisterRequest):
+    """
+    Registration flow:
+    1. Check mobile not already registered
+    2. Create user in MongoDB (is_verified=False)
+    3. Generate OTP → store hashed in otps collection
+    4. Send SMS (in dev mode: always succeeds, OTP stored for /dev-otp)
+    5. Return success — frontend moves to OTP step
+
+    FIX: No longer deletes user on SMS failure.
+    In dev mode, send_otp_sms() always returns True.
+    In production, if SMS fails we raise 503 but keep the user document
+    so they can retry without re-registering.
+    """
+    users_col = get_users_collection()
+
+    # Validate mobile format
+    mobile = body.mobile.strip()
+    if not mobile.isdigit() or len(mobile) != 10:
+        raise HTTPException(
+            status_code=422,
+            detail="Mobile number must be exactly 10 digits."
+        )
+
+    # Check duplicate mobile
+    existing = await users_col.find_one({"mobile": mobile})
+    if existing:
+        if existing.get("is_verified"):
+            raise HTTPException(
+                status_code=409,
+                detail="This mobile number is already registered. Please login instead."
+            )
+        else:
+            # Unverified user from previous attempt — refresh details, resend OTP
+            logger.info(f"Resending OTP to unverified user: {mobile}")
+            await users_col.update_one(
+                {"_id": existing["_id"]},
+                {"$set": {
+                    "full_name":   body.full_name.strip(),
+                    "family_name": body.family_name.strip(),
+                    "head_name":   body.head_name.strip(),
+                    "gender":      body.gender.value if body.gender else existing.get("gender"),
+                    "dob":         body.dob or existing.get("dob"),
+                    "updated_at":  datetime.utcnow(),
+                }}
+            )
+            otp  = generate_otp()
+            try:
+                await store_otp(mobile, otp)
+            except HTTPException as e:
+                raise e
+            sent = await send_otp_sms(mobile, otp)
+            if not sent:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "SMS delivery failed. "
+                        "Check your FAST2SMS_API_KEY in backend/.env "
+                        "or set APP_ENV=development for testing without SMS."
+                    )
+                )
+            return SuccessResponse(
+                message=f"OTP resent to +91{mobile}. Enter it to complete registration.",
+                data={"mobile": mobile, "expires_in_minutes": 5}
+            )
+
+    # Create new user document
+    new_user = {
+        "mobile":      mobile,
+        "full_name":   body.full_name.strip(),
+        "family_name": body.family_name.strip(),
+        "head_name":   body.head_name.strip(),
+        "aadhaar_ref": body.aadhaar_ref,
+        "gender":      body.gender.value if body.gender else None,
+        "dob":         body.dob,
+        "is_verified": False,
+        "created_at":  datetime.utcnow(),
+        "updated_at":  datetime.utcnow(),
+    }
+
+    try:
+        result = await users_col.insert_one(new_user)
+        logger.info(f"New user created: {mobile} id={result.inserted_id}")
+    except Exception as e:
+        logger.error(f"MongoDB insert failed for {mobile}: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database error while creating user: {str(e)}"
+        )
+
+    # Generate and store OTP
+    otp = generate_otp()
+    try:
+        await store_otp(mobile, otp)
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"store_otp failed for {mobile}: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to store OTP: {str(e)}"
+        )
+
+    # Send SMS (dev mode always returns True)
+    sent = await send_otp_sms(mobile, otp)
+    if not sent:
+        # Production SMS failure — keep user, raise 503 with helpful message
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Your account was created but SMS delivery failed. "
+                "Check FAST2SMS_API_KEY or TWILIO_* in backend/.env. "
+                "Set APP_ENV=development to test without SMS."
+            )
+        )
+
+    msg = (
+        f"OTP sent to +91{mobile}. Enter it to complete registration."
+        if APP_ENV == "production"
+        else f"[DEV] OTP generated for +91{mobile}. Check the yellow box on screen."
+    )
+
+    return SuccessResponse(
+        message=msg,
+        data={"mobile": mobile, "expires_in_minutes": 5}
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# SEND OTP (Login)
+# ══════════════════════════════════════════════════════════════
+
+@router.post("/send-otp", response_model=SuccessResponse)
+async def send_otp(body: SendOTPRequest):
+    """
+    Login Step 1 — sends OTP to registered mobile.
+    FIX: better error messages, returns exact failure reason.
+    """
+    users_col = get_users_collection()
+    mobile    = body.mobile.strip()
+
+    user = await users_col.find_one({"mobile": mobile})
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="Mobile number not registered. Please register first."
+        )
+
+    if not user.get("is_verified"):
+        raise HTTPException(
+            status_code=403,
+            detail="Account not yet verified. Please complete registration first."
+        )
+
+    otp = generate_otp()
+    try:
+        await store_otp(mobile, otp)
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate OTP: {str(e)}")
+
+    sent = await send_otp_sms(mobile, otp)
+    if not sent:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "SMS delivery failed. "
+                "Check FAST2SMS_API_KEY in backend/.env. "
+                "Set APP_ENV=development to use on-screen OTP instead."
+            )
+        )
+
+    msg = (
+        f"OTP sent to +91{mobile}"
+        if APP_ENV == "production"
+        else f"[DEV] OTP generated for +91{mobile}. Check the yellow box on screen."
+    )
+
+    return SuccessResponse(
+        message=msg,
+        data={"mobile": mobile, "expires_in_minutes": 5}
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# RESEND OTP
+# ══════════════════════════════════════════════════════════════
+
+@router.post("/resend-otp", response_model=SuccessResponse)
+async def resend_otp(body: ResendOTPRequest):
+    """
+    Resend OTP. store_otp() enforces 30s cooldown automatically.
+    """
+    mobile = body.mobile.strip()
+    otp    = generate_otp()
+
+    try:
+        await store_otp(mobile, otp)
+    except HTTPException as e:
+        raise e
+
+    sent = await send_otp_sms(mobile, otp)
+    if not sent:
+        raise HTTPException(
+            status_code=503,
+            detail="SMS delivery failed. Please try again."
+        )
+
+    return SuccessResponse(
+        message=f"[DEV] New OTP generated for +91{mobile}. Check the yellow box."
+        if APP_ENV != "production"
+        else f"New OTP sent to +91{mobile}"
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# OTP STATUS
+# ══════════════════════════════════════════════════════════════
+
+@router.get("/otp-status", response_model=OTPStatusResponse)
+async def otp_status(mobile: str = Query(..., min_length=10, max_length=10)):
+    """Returns cooldown info for the frontend resend timer."""
+    s = await get_otp_status(mobile)
+    return OTPStatusResponse(**s)
+
+
+# ══════════════════════════════════════════════════════════════
+# VERIFY OTP
+# ══════════════════════════════════════════════════════════════
+
+@router.post("/verify-otp", response_model=TokenResponse)
+async def verify_otp_and_login(body: VerifyOTPRequest):
+    """
+    Verifies OTP, marks user verified, issues JWT.
+    Shared by both Login and Registration.
+    """
+    mobile = body.mobile.strip()
+
+    is_valid = await verify_otp(mobile, body.otp)
+    if not is_valid:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired OTP. Please check the code and try again."
+        )
+
+    users_col = get_users_collection()
+    user      = await users_col.find_one({"mobile": mobile})
+
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    is_new = not user.get("is_verified", False)
+
+    await users_col.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"is_verified": True, "updated_at": datetime.utcnow()}}
+    )
+
+    # The user becomes the ROOT of their family tree (created once, reused later)
+    await ensure_self_member({**user, "is_verified": True})
+
+    user_id = str(user["_id"])
+    token   = create_access_token({"user_id": user_id, "mobile": mobile})
+
+    return TokenResponse(
+        access_token=token,
+        token_type="bearer",
+        user_id=user_id,
+        mobile=mobile,
+        full_name=user.get("full_name"),
+        family_name=user.get("family_name"),
+        is_new_user=is_new,
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# SETUP PROFILE
+# ══════════════════════════════════════════════════════════════
+
+@router.post("/setup-profile", response_model=SuccessResponse)
+async def setup_profile(body: dict, current_user: dict = Depends(get_current_user)):
+    users_col = get_users_collection()
+    await users_col.update_one(
+        {"_id": ObjectId(current_user["id"])},
+        {"$set": {
+            "family_name": body.get("family_name"),
+            "head_name":   body.get("head_name"),
+            "updated_at":  datetime.utcnow(),
+        }}
+    )
+    return SuccessResponse(message="Profile updated successfully")
+
+
+# ══════════════════════════════════════════════════════════════
+# GET ME
+# ══════════════════════════════════════════════════════════════
+
+@router.get("/me", response_model=UserResponse)
+async def get_me(current_user: dict = Depends(get_current_user)):
+    return UserResponse(
+        id=current_user["id"],
+        mobile=current_user["mobile"],
+        full_name=current_user.get("full_name"),
+        family_name=current_user.get("family_name"),
+        head_name=current_user.get("head_name"),
+        is_verified=current_user.get("is_verified", False),
+        created_at=current_user["created_at"],
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# DEV OTP — development only
+# ══════════════════════════════════════════════════════════════
+
+@router.get("/dev-otp")
+async def dev_otp_peek(mobile: str = Query(..., min_length=10, max_length=10)):
+    """
+    Returns plaintext OTP for development testing.
+    HTTP 403 in production. HTTP 404 if OTP used/expired/not found.
+    """
+    if APP_ENV == "production":
+        raise HTTPException(
+            status_code=403,
+            detail="This endpoint is disabled in production."
+        )
+
+    otp = await get_dev_otp(mobile)
+    if otp is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "No active OTP found for this mobile. "
+                "It may be expired (5 min), already used, or not yet requested. "
+                "Try registering/logging in again."
+            )
+        )
+
+    return {
+        "dev_mode":          True,
+        "mobile":            mobile,
+        "otp":               otp,
+        "warning":           "Development only. Never expose in production.",
+        "expires_in_minutes": 5,
+    }===== routes\members.py ===== 
+"""
+routes/members.py
+─────────────────
+Family member CRUD endpoints:
+  POST   /api/members/add          — Add new member
+  GET    /api/members              — List all members
+  GET    /api/members/{id}         — Get single member
+  PUT    /api/members/{id}         — Update member
+  DELETE /api/members/{id}         — Delete member
+  POST   /api/members/link         — Link relationship
+  GET    /api/members/search       — Search members
+  GET    /api/members/birthdays    — Upcoming birthdays
+"""
+
+from fastapi import APIRouter, HTTPException, status, Depends, Query
+from datetime import datetime, date
+from bson import ObjectId
+from typing import Optional
+
+from models.schemas import (
+    MemberCreate, MemberUpdate, MemberResponse,
+    MemberListResponse, RelationshipCreate, SuccessResponse
+)
+from config.database import get_members_collection
+from utils.auth import get_current_user
+from utils.relations import gender_conflict, reverse_relation
+from utils.self_member import ensure_self_member
+
+router = APIRouter(prefix="/api/members", tags=["Members"])
+
+
+# ── Helper: serialize MongoDB member doc ──────────────────────
+def serialize_member(m: dict) -> dict:
+    m["id"] = str(m["_id"])
+    del m["_id"]
+    # Convert ObjectId references in relations to strings
+    for rel in m.get("relations", []):
+        if "member_id" in rel:
+            rel["member_id"] = str(rel["member_id"])
+    return m
+
+
+# ── Helper: determine tree node role + color ──────────────────
+def get_node_color(relations: list) -> dict:
+    """Returns vis-network color based on relation type."""
+    if not relations:
+        return {"background": "#EDF7F2", "border": "#1A7A4C"}   # root — green
+    rel = relations[0].get("relation_type", "")
+    if rel in ["Son", "Daughter", "Grandson", "Granddaughter"]:
+        return {"background": "#F0F9FF", "border": "#0369A1"}   # child — blue
+    if rel in ["Father", "Mother", "Grandfather", "Grandmother"]:
+        return {"background": "#EEF2FF", "border": "#4338CA"}   # parent — purple
+    if rel == "Spouse":
+        return {"background": "#FFFBEB", "border": "#D97706"}   # spouse — amber
+    return {"background": "#F3F4F6", "border": "#6B7280"}       # other — gray
+
+
+# ══════════════════════════════════════════════════════════════
+# POST /api/members/add
+# ══════════════════════════════════════════════════════════════
+@router.post("/add", response_model=MemberResponse, status_code=201)
+async def add_member(
+    body: MemberCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Adds a family member and links them into the tree.
+
+    The logged-in user is the root (auto-created). If `related_to` is not sent,
+    the new person is linked to the root ("you").
+
+    Placement is decided by the tree layout:
+        Father  → LEFT of the person        Mother → RIGHT of the person
+        Spouse  → beside   Son/Daughter → below   Brother/Sister → beside the root
+
+    Validation:
+      • a relation is required (no floating members)
+      • gender must match the relation (Father must be Male, Mother Female …)
+      • a person can have only ONE father and ONE mother
+      • you can only link to members of your own tree
+    """
+    members_col = get_members_collection()
+    uid         = current_user["id"]
+
+    if body.relation is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Choose how this person is related to someone in your family tree."
+        )
+
+    problem = gender_conflict(body.relation.value, body.gender.value)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
+    # Who is the new person related to? default → the root (the user)
+    if body.related_to:
+        try:
+            related_oid = ObjectId(body.related_to)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid 'related_to' member id")
+        related = await members_col.find_one({"_id": related_oid, "user_id": uid})
+    else:
+        related = await ensure_self_member(current_user)
+        related_oid = related["_id"]
+
+    if not related:
+        raise HTTPException(status_code=404, detail="The member you are linking to was not found in your tree")
+
+    # one father / one mother per person
+    if body.relation.value in ("Father", "Mother") and body.gender.value in ("Male", "Female"):
+        parent_ids = [r["member_id"] for r in related.get("relations", [])
+                      if r.get("relation_type") in ("Son", "Daughter")]
+        if parent_ids:
+            async for p in members_col.find({"_id": {"$in": parent_ids}}):
+                if p.get("gender") == body.gender.value:
+                    role = "father" if body.gender.value == "Male" else "mother"
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"{related['first_name']} already has a {role} in the tree "
+                               f"({p['first_name']} {p['last_name']})."
+                    )
+
+    now = datetime.utcnow()
+    member_doc = {
+        "user_id":    uid,
+        "is_self":    False,
+        "first_name": body.first_name,
+        "last_name":  body.last_name,
+        "gender":     body.gender.value,
+        "dob":        body.dob,
+        "mobile":     body.mobile,
+        "email":      body.email,
+        "occupation": body.occupation,
+        "status":     body.status.value,
+        "city":       body.city,
+        "state":      body.state,
+        "notes":      body.notes,
+        "photo_url":  None,
+        "relations":  [{
+            "member_id":     related_oid,
+            "relation_type": body.relation.value,      # "new person is <relation> of related"
+        }],
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = await members_col.insert_one(member_doc)
+
+    # reverse entry on the related member (gender-aware: Mother is no longer stored as "Father")
+    await members_col.update_one(
+        {"_id": related_oid},
+        {"$push": {"relations": {
+            "member_id":     result.inserted_id,
+            "relation_type": reverse_relation(body.relation.value, related.get("gender")),
+        }}}
+    )
+
+    created = await members_col.find_one({"_id": result.inserted_id})
+    return MemberResponse(**serialize_member(created))
+
+
+# ══════════════════════════════════════════════════════════════
+# GET /api/members
+# ══════════════════════════════════════════════════════════════
+@router.get("", response_model=MemberListResponse)
+async def get_members(
+    page:  int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Returns paginated list of all family members for this user.
+
+    Query params:
+        page  — page number (default 1)
+        limit — members per page (default 20, max 100)
+
+    Only returns members belonging to the logged-in user
+    (filtered by user_id — each user sees only their family).
+    """
+    await ensure_self_member(current_user)      # the user always exists as the root
+    members_col = get_members_collection()
+    skip        = (page - 1) * limit
+
+    # Count total for pagination
+    total = await members_col.count_documents({"user_id": current_user["id"]})
+
+    # Fetch with pagination, sorted by creation date
+    cursor  = members_col.find(
+        {"user_id": current_user["id"]}
+    ).sort([("is_self", -1), ("created_at", 1)]).skip(skip).limit(limit)
+
+    members = []
+    async for m in cursor:
+        members.append(MemberResponse(**serialize_member(m)))
+
+    return MemberListResponse(
+        members=members,
+        total=total,
+        page=page,
+        limit=limit,
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# GET /api/members/{member_id}
+# ══════════════════════════════════════════════════════════════
+@router.get("/{member_id}", response_model=MemberResponse)
+async def get_member(
+    member_id: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Returns a single member by their MongoDB _id.
+
+    Raises 404 if member not found.
+    Raises 403 if member belongs to a different user.
+    """
+    members_col = get_members_collection()
+
+    try:
+        oid = ObjectId(member_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid member ID format")
+
+    member = await members_col.find_one({"_id": oid})
+
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+
+    # Security check — user can only access their own members
+    if member["user_id"] != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    return MemberResponse(**serialize_member(member))
+
+
+# ══════════════════════════════════════════════════════════════
+# PUT /api/members/{member_id}
+# ══════════════════════════════════════════════════════════════
+@router.put("/{member_id}", response_model=MemberResponse)
+async def update_member(
+    member_id: str,
+    body: MemberUpdate,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Updates a family member's details.
+
+    Only updates fields that are provided (not None).
+    Uses $set operator — other fields remain unchanged.
+
+    Example: { "occupation": "Doctor" } only updates occupation.
+    """
+    members_col = get_members_collection()
+
+    try:
+        oid = ObjectId(member_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid member ID")
+
+    member = await members_col.find_one({"_id": oid})
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if member["user_id"] != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    # Build update dict — only include non-None fields
+    update_data = {
+        k: v for k, v in body.model_dump().items() if v is not None
+    }
+    update_data["updated_at"] = datetime.utcnow()
+
+    await members_col.update_one({"_id": oid}, {"$set": update_data})
+
+    updated = await members_col.find_one({"_id": oid})
+    return MemberResponse(**serialize_member(updated))
+
+
+# ══════════════════════════════════════════════════════════════
+# DELETE /api/members/{member_id}
+# ══════════════════════════════════════════════════════════════
+@router.delete("/{member_id}", response_model=SuccessResponse)
+async def delete_member(
+    member_id: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Deletes a member and removes all references to them
+    from other members' relations arrays.
+
+    Steps:
+    1. Find and verify the member
+    2. Delete the member document
+    3. Pull this member's ID from all other members' relations
+    """
+    members_col = get_members_collection()
+
+    try:
+        oid = ObjectId(member_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid member ID")
+
+    member = await members_col.find_one({"_id": oid})
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if member["user_id"] != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    if member.get("is_self"):
+        raise HTTPException(
+            status_code=400,
+            detail="You cannot delete yourself — you are the root of your family tree."
+        )
+
+    # Delete the member
+    await members_col.delete_one({"_id": oid})
+
+    # Remove all references to this member from other members
+    await members_col.update_many(
+        {"user_id": current_user["id"]},
+        {"$pull": {"relations": {"member_id": oid}}}
+    )
+
+    return SuccessResponse(message=f"Member deleted successfully")
+
+
+# ══════════════════════════════════════════════════════════════
+# POST /api/members/link
+# ══════════════════════════════════════════════════════════════
+@router.post("/link", response_model=SuccessResponse)
+async def link_relationship(
+    body: RelationshipCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Creates a bidirectional relationship between two members.
+    Used when user manually links members from the Relationships page.
+    """
+    members_col = get_members_collection()
+
+    from_id = ObjectId(body.from_member_id)
+    to_id   = ObjectId(body.to_member_id)
+
+    # Verify both members exist and belong to this user
+    from_m = await members_col.find_one({"_id": from_id, "user_id": current_user["id"]})
+    to_m   = await members_col.find_one({"_id": to_id,   "user_id": current_user["id"]})
+
+    if not from_m or not to_m:
+        raise HTTPException(status_code=404, detail="One or both members not found")
+
+    problem = gender_conflict(body.relation_type.value, from_m.get("gender"))
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
+    # Add relation to from_member
+    await members_col.update_one(
+        {"_id": from_id},
+        {"$push": {"relations": {
+            "member_id":    to_id,
+            "relation_type": body.relation_type.value,
+        }}}
+    )
+
+    # Add reverse relation to to_member (gender-aware)
+    reverse = reverse_relation(body.relation_type.value, to_m.get("gender"))
+    await members_col.update_one(
+        {"_id": to_id},
+        {"$push": {"relations": {
+            "member_id":    from_id,
+            "relation_type": reverse,
+        }}}
+    )
+
+    return SuccessResponse(message="Relationship linked successfully")
+
+
+# ══════════════════════════════════════════════════════════════
+# GET /api/members/search?query=rohit
+# ══════════════════════════════════════════════════════════════
+@router.get("/search/query", response_model=MemberListResponse)
+async def search_members(
+    q: str = Query(..., min_length=1),
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Full-text search across member names, city, and occupation.
+    Uses MongoDB regex search (case-insensitive).
+
+    Example: GET /api/members/search/query?q=rohit
+    Returns all members whose name/city/occupation contains "rohit"
+    """
+    members_col = get_members_collection()
+
+    regex   = {"$regex": q, "$options": "i"}   # case-insensitive
+    results = members_col.find({
+        "user_id": current_user["id"],
+        "$or": [
+            {"first_name": regex},
+            {"last_name":  regex},
+            {"city":       regex},
+            {"occupation": regex},
+        ]
+    })
+
+    members = []
+    async for m in results:
+        members.append(MemberResponse(**serialize_member(m)))
+
+    return MemberListResponse(members=members, total=len(members), page=1, limit=100)
+
+
+# ══════════════════════════════════════════════════════════════
+# GET /api/members/birthdays/upcoming
+# ══════════════════════════════════════════════════════════════
+@router.get("/birthdays/upcoming")
+async def get_upcoming_birthdays(
+    days: int = Query(30, ge=1, le=365),
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Returns members with birthdays in the next N days.
+
+    Steps:
+    1. Fetches all members for this user
+    2. Parses each member's DOB
+    3. Calculates days until next birthday
+    4. Returns members whose birthday falls within N days
+    5. Sorted by days remaining (nearest first)
+    """
+    members_col = get_members_collection()
+    today       = date.today()
+    results     = []
+
+    cursor = members_col.find({"user_id": current_user["id"]})
+    async for m in cursor:
+        try:
+            dob       = datetime.strptime(m["dob"], "%Y-%m-%d").date()
+            next_bday = dob.replace(year=today.year)
+
+            # If birthday already passed this year, use next year
+            if next_bday < today:
+                next_bday = dob.replace(year=today.year + 1)
+
+            days_left = (next_bday - today).days
+
+            if days_left <= days:
+                results.append({
+                    "id":         str(m["_id"]),
+                    "name":       f"{m['first_name']} {m['last_name']}",
+                    "dob":        m["dob"],
+                    "days_left":  days_left,
+                    "next_bday":  next_bday.strftime("%d %b %Y"),
+                })
+        except Exception:
+            continue   # skip members with invalid DOB format
+
+    results.sort(key=lambda x: x["days_left"])
+    return {"birthdays": results, "total": len(results)}===== routes\tree.py ===== 
+"""
+routes/tree.py   (UPDATED)
+──────────────────────────
+  GET  /api/tree                          main family tree (root = the logged-in user)
+  GET  /api/tree/member/{member_id}       tree of the clicked member (maps the card to a registered account)
+  GET  /api/tree/account/{user_id}        NEW: a registered account's actual tree, fetched by its unique user id
+  POST /api/tree/links/request            NEW: ask a registered account to share its tree
+  GET  /api/tree/links/incoming           NEW: requests addressed to ME (and who I currently share with)
+  POST /api/tree/links/{id}/decide        NEW: allow / decline / stop sharing
+  GET  /api/tree/stats                    dashboard statistics
+
+HOW CLICKING "PRIYA" WORKS
+    1. the clicked card is Priya's record inside Ram Kumar's tree
+    2. utils/account_access.resolve_account maps it to Priya's REGISTERED ACCOUNT → her user id
+    3. if Priya has consented → her tree is loaded by that user id  (members.user_id == her id)
+    4. if not → only the relationships stored in Ram Kumar's tree are shown, WITH the reason
+    Ram Kumar stays highlighted as ROOT in every tree.  Nothing is ever written to a tree.
+"""
+
+from datetime import datetime
+from typing import Literal, Optional
+
+from bson import ObjectId
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from config.database import get_members_collection, get_users_collection
+from utils.account_access import (
+    authorized_for_account, is_mobile, links_collection, listed_in_account,
+    resolve_account, user_by_id,
+)
+from utils.auth import get_current_user
+from utils.family_scope import family_ids
+from utils.self_member import ensure_self_member
+from utils.tree_layout import compute_layout
+
+router = APIRouter(prefix="/api/tree", tags=["Family Tree"])
+
+# node colours: (background, border)
+COLORS = {
+    "self":       ("#EDF7F2", "#1A7A4C"),   # you / root  — green
+    "paternal":   ("#EEF2FF", "#4338CA"),   # father's side — indigo
+    "maternal":   ("#FDF2F8", "#BE185D"),   # mother's side — rose
+    "spouse":     ("#FFFBEB", "#D97706"),   # spouse — amber
+    "descendant": ("#F0F9FF", "#0369A1"),   # children / grandchildren — sky
+    "sibling":    ("#F0FDF4", "#15803D"),
+    "other":      ("#F3F4F6", "#6B7280"),
+}
+
+
+async def _load_members(user_id: str):
+    """Every member of ONE account (members.user_id == that account's unique user id)."""
+    cursor = get_members_collection().find({"user_id": user_id}).sort("created_at", 1)
+    members = []
+    async for m in cursor:
+        members.append({
+            "id":         str(m["_id"]),
+            "gender":     m.get("gender"),
+            "is_self":    bool(m.get("is_self")),          # True only for that account's own root record
+            "first_name": m.get("first_name", ""),
+            "last_name":  m.get("last_name", ""),
+            "occupation": m.get("occupation") or "",
+            "photo_url":  m.get("photo_url"),
+            "mobile":     m.get("mobile"),
+            "status":     m.get("status"),
+            "city":       m.get("city"),
+            "state":      m.get("state"),
+            "relations": [
+                {"member_id": str(r.get("member_id")), "relation_type": r.get("relation_type")}
+                for r in (m.get("relations") or [])
+            ],
+        })
+    return members
+
+
+def _serialize(members, layout):
+    """Turns members + the computed layout into the nodes / edges the frontend draws."""
+    nodes = []
+    for m in members:
+        p = layout["nodes"][m["id"]]
+        bg, border = COLORS.get(p["branch"], COLORS["other"])
+        label = f"{m['first_name']}\n{m['last_name']}".strip()
+        if m["is_self"]:
+            label = "★ " + label
+        nodes.append({
+            "id":              m["id"],
+            "label":           label,
+            "x":               p["x"],
+            "y":               p["y"],
+            "level":           p["level"],
+            "branch":          p["branch"],
+            "is_self":         m["is_self"],
+            "relation":        p["relation"],
+            "first_name":      m["first_name"],
+            "last_name":       m["last_name"],
+            "gender":          m["gender"],
+            "occupation":      m["occupation"],
+            "photo_url":       m["photo_url"],
+            "color":           {"background": bg, "border": border},
+            "borderWidth":     4 if m["is_self"] else 2,
+            "font":            {"color": "#1F2937", "size": 13 if m["is_self"] else 12, "face": "Segoe UI"},
+            "shape":           "ellipse",
+            "widthConstraint": 80,
+            "title": f"{m['first_name']} {m['last_name']}"
+                     + (" (You — root)" if m["is_self"] else "")
+                     + (f" · {m['occupation']}" if m["occupation"] else ""),
+        })
+
+    edges = []
+    for e in layout["edges"]:
+        base = {"from": e["from"], "to": e["to"], "kind": e["kind"], "label": e.get("label"),
+                "arrows": {"to": {"enabled": False}}}
+        if e["kind"] == "parent":
+            base.update({"color": {"color": "#9CA3AF"}, "width": 1.6,
+                         "smooth": {"type": "cubicBezier", "forceDirection": "vertical", "roundness": 0.5}})
+        elif e["kind"] == "spouse":
+            base.update({"color": {"color": "#D97706"}, "width": 2, "dashes": True, "smooth": False,
+                         "label": "Spouse", "font": {"size": 9, "color": "#B45309", "align": "top"}})
+        elif e["kind"] == "sibling":
+            base.update({"color": {"color": "#86EFAC"}, "width": 1.4, "dashes": True, "smooth": False})
+        else:
+            base.update({"color": {"color": "#D1D5DB"}, "width": 1,
+                         "smooth": {"type": "curvedCW", "roundness": 0.2},
+                         "label": e.get("label") or "", "font": {"size": 9, "color": "#9CA3AF"}})
+        edges.append(base)
+    return nodes, edges
+
+
+def _full_name(doc) -> str:
+    return f"{doc.get('first_name', '')} {doc.get('last_name', '')}".strip()
+
+
+async def _tree_payload(current_user, owner_id, center_id, *, whole_account, foreign, source, center_label,
+                        link_status=None, notice=None, highlight_member_id=None, account_user_id=None):
+    """Builds the nodes / edges of ONE account's tree, centred on `center_id`."""
+    members = await _load_members(owner_id)
+    ids = {m["id"] for m in members}
+    if not members or center_id not in ids:
+        raise HTTPException(status_code=404, detail="Member not found in your family tree")
+
+    keep = ids if whole_account else set(family_ids(center_id, members))
+    subset = [m for m in members if m["id"] in keep]
+
+    # the person highlighted with the ROOT badge is the LOGGED-IN USER wherever he or she appears
+    if foreign:
+        wanted = highlight_member_id if highlight_member_id in keep else None
+        viewer_mobile = current_user.get("mobile")
+        marked, display = False, []
+        for m in subset:
+            if wanted:
+                hit = (not marked) and m["id"] == wanted
+            else:
+                hit = (not marked) and is_mobile(viewer_mobile) and m.get("mobile") == viewer_mobile
+            marked = marked or hit
+            display.append({**m, "is_self": hit})
+    else:
+        display = [dict(m) for m in subset]               # the real is_self flag of the viewer's own account
+
+    layout = compute_layout([{**m, "is_self": m["id"] == center_id} for m in subset])
+    nodes, edges = _serialize(display, layout)
+    for n, m in zip(nodes, display):
+        n["label"] = ("★ " if m["is_self"] else "") + f"{m['first_name']}\n{m['last_name']}".strip()
+        n["borderWidth"] = 4 if m["is_self"] else 2
+        if foreign:                                        # someone else's account: names only, no contact details
+            n["profile"] = {"first_name": m["first_name"], "last_name": m["last_name"], "gender": m["gender"],
+                            "occupation": m["occupation"], "status": m["status"],
+                            "city": m["city"], "state": m["state"]}
+
+    main_root = await get_members_collection().find_one({"user_id": current_user["id"], "is_self": True})
+    return {
+        "root_id":         center_id,                      # centre of THIS view
+        "main_root_id":    str(main_root["_id"]) if main_root else None,
+        "source":          source,                         # own_account | linked_account
+        "account_user_id": account_user_id,                # the unique user id the tree was fetched by
+        "link_status":     link_status,
+        "center_label":    center_label,
+        "notice":          notice,
+        "nodes":           nodes,
+        "edges":           edges,
+        "generations":     layout["generations"],
+        "total_members":   len(subset),
+        "has_relations":   len(subset) > 1,
+    }
+
+
+def _center_of(members):
+    return next((m["id"] for m in members if m["is_self"]), members[0]["id"] if members else None)
+
+
+def _notice(status, member):
+    first = member.get("first_name", "this person")
+    return {
+        "not_acknowledged": f"{first} has a registered account. Send a request below to view their own family "
+                            "tree — they must allow it first. Until then only the relationships stored in your "
+                            "own tree are shown.",
+        "pending":          f"You asked {first} to share their family tree. It will open here as soon as they allow it. "
+                            "Until then only the relationships stored in your own tree are shown.",
+        "declined":         f"{first} has not allowed access to their family tree, so only the relationships stored "
+                            "in your own tree are shown.",
+        "no_mobile":        f"To open {first}'s own family tree, link their registered account below. "
+                            "Until then only the relationships stored in your own tree are shown.",
+        "no_account":       f"Nobody is registered with the mobile number saved for {first}. Link their registered "
+                            "account below once they have registered.",
+    }.get(status)
+
+
+# ══════════════════════════════════════════════════════════════
+# MAIN TREE
+# ══════════════════════════════════════════════════════════════
+@router.get("")
+async def get_family_tree(current_user: dict = Depends(get_current_user)):
+    """The MAIN tree. The logged-in user is always its root (created automatically if missing)."""
+    await ensure_self_member(current_user)
+    members = await _load_members(current_user["id"])
+    layout = compute_layout(members)
+    nodes, edges = _serialize(members, layout)
+    return {
+        "root_id":       layout["root_id"],
+        "nodes":         nodes,
+        "edges":         edges,
+        "generations":   layout["generations"],
+        "total_members": len(members),
+    }
+
+
+# ══════════════════════════════════════════════════════════════
+# CLICKED MEMBER
+# ══════════════════════════════════════════════════════════════
+@router.get("/member/{member_id}")
+async def get_member_family_tree(member_id: str, current_user: dict = Depends(get_current_user)):
+    """
+    The tree of the member with this id.  Read-only.
+
+      • member of ANOTHER account → readable only if that account consented (else a plain 404)
+      • member of MY account with a registered, consenting account → THAT account's tree,
+        fetched by its unique user id
+      • anything else → only the relationships stored for the member, plus the reason why
+        no separate account tree is shown
+    """
+    if not ObjectId.is_valid(member_id):
+        raise HTTPException(status_code=400, detail="Invalid member id")
+    viewer_id = current_user["id"]
+    doc = await get_members_collection().find_one({"_id": ObjectId(member_id)})
+    not_found = HTTPException(status_code=404, detail="Member not found in your family tree")
+    if not doc:
+        raise not_found
+    owner_id = doc["user_id"]
+    foreign = owner_id != viewer_id
+    if foreign and not await authorized_for_account(current_user, owner_id):
+        raise not_found
+    await ensure_self_member(current_user)
+
+    link_status, notice = None, None
+    if not foreign and not doc.get("is_self"):
+        link_status, target, link = await resolve_account(current_user, doc)
+        if link_status == "linked":
+            target_id = str(target["_id"])
+            members = await _load_members(target_id)
+            if members:
+                return await _tree_payload(
+                    current_user, target_id, _center_of(members), whole_account=True, foreign=True,
+                    source="linked_account", center_label="Tree owner", link_status="linked",
+                    highlight_member_id=(link or {}).get("target_member_id"), account_user_id=target_id)
+            link_status = "no_account"
+        notice = _notice(link_status, doc)
+
+    return await _tree_payload(
+        current_user, owner_id, member_id,
+        whole_account=bool(doc.get("is_self")) and not foreign, foreign=foreign,
+        source="own_account", center_label="Selected member",
+        link_status=link_status, notice=notice)
+
+
+# ══════════════════════════════════════════════════════════════
+# A REGISTERED ACCOUNT, BY ITS UNIQUE USER ID
+# ══════════════════════════════════════════════════════════════
+@router.get("/account/{user_id}")
+async def get_account_tree(user_id: str, current_user: dict = Depends(get_current_user)):
+    """
+    The actual tree of the account with this unique user id (users._id).
+    Allowed for the owner, for an account that APPROVED the viewer, or one that already lists the viewer.
+    """
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user id")
+    await ensure_self_member(current_user)
+    target = await user_by_id(user_id)
+    if not target or not await authorized_for_account(current_user, user_id):
+        raise HTTPException(status_code=404, detail="Account not found or not shared with you")
+    members = await _load_members(user_id)
+    link = await links_collection().find_one(
+        {"viewer_user_id": current_user["id"], "target_user_id": user_id, "status": "approved"})
+    mine = user_id == current_user["id"]
+    return await _tree_payload(
+        current_user, user_id, _center_of(members), whole_account=True, foreign=not mine,
+        source="own_account" if mine else "linked_account", center_label="Tree owner",
+        link_status=None if mine else "linked",
+        highlight_member_id=(link or {}).get("target_member_id"), account_user_id=user_id)
+
+
+# ══════════════════════════════════════════════════════════════
+# LINK REQUESTS  (consent)
+# ══════════════════════════════════════════════════════════════
+class LinkRequestBody(BaseModel):
+    member_id: str
+    mobile: Optional[str] = None
+
+
+class DecisionBody(BaseModel):
+    action: Literal["allow", "decline", "revoke"]
+    member_id: Optional[str] = None
+
+
+@router.post("/links/request")
+async def request_link(body: LinkRequestBody, current_user: dict = Depends(get_current_user)):
+    """
+    Ask the registered account behind one of MY members to share its tree.
+    The account is found by its mobile number (the one saved on the record, or the one typed here);
+    the link itself stores that account's unique user id.
+    """
+    if not ObjectId.is_valid(body.member_id):
+        raise HTTPException(status_code=400, detail="Invalid member id")
+    doc = await get_members_collection().find_one({"_id": ObjectId(body.member_id), "user_id": current_user["id"]})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Member not found in your family tree")
+    if doc.get("is_self"):
+        raise HTTPException(status_code=400, detail="That is you — your tree is already the main tree")
+
+    mobile = body.mobile or doc.get("mobile")
+    if not is_mobile(mobile):
+        raise HTTPException(status_code=400, detail="Enter the person's 10-digit registered mobile number")
+    if mobile == current_user.get("mobile"):
+        raise HTTPException(status_code=400, detail="That is your own mobile number")
+    target = await get_users_collection().find_one({"mobile": mobile, "is_verified": True})
+    if not target:
+        raise HTTPException(status_code=404, detail="No registered account uses this mobile number")
+    target_id = str(target["_id"])
+
+    links = links_collection()
+    now = datetime.utcnow()
+    approved_before = await links.find_one(
+        {"viewer_user_id": current_user["id"], "target_user_id": target_id, "status": "approved"})
+    listed = await listed_in_account(current_user, target_id)
+    status = "approved" if (approved_before or listed) else "pending"
+    fields = {
+        "target_user_id": target_id, "status": status, "decided_at": now if status == "approved" else None,
+        "target_member_id": (approved_before or {}).get("target_member_id") or (str(listed["_id"]) if listed else None),
+    }
+    await links.update_one(
+        {"viewer_user_id": current_user["id"], "viewer_member_id": body.member_id},
+        {"$set": fields, "$setOnInsert": {"created_at": now}},
+        upsert=True)
+    return {"status": status, "account_user_id": target_id if status == "approved" else None}
+
+
+@router.get("/links/incoming")
+async def incoming_links(current_user: dict = Depends(get_current_user)):
+    """Requests addressed to ME, plus who I already share my tree with."""
+    await ensure_self_member(current_user)
+    mine = await _load_members(current_user["id"])
+    out = []
+    async for link in links_collection().find({"target_user_id": current_user["id"]}).sort("created_at", -1):
+        requester = await user_by_id(link["viewer_user_id"])
+        if not requester:
+            continue
+        listed_as = None
+        try:
+            rec = await get_members_collection().find_one({"_id": ObjectId(link["viewer_member_id"])})
+            listed_as = _full_name(rec) if rec else None
+        except Exception:
+            pass
+        suggested = next((m["id"] for m in mine if m.get("mobile") and m["mobile"] == requester.get("mobile")), None)
+        out.append({
+            "link_id": str(link["_id"]), "status": link["status"],
+            "requester_name": requester.get("full_name") or "A family member",
+            "requester_hint": "••••••" + (requester.get("mobile") or "")[-4:],
+            "listed_as": listed_as,
+            "target_member_id": link.get("target_member_id") or suggested,
+        })
+    return {"requests": out, "my_members": [{"id": m["id"], "name": _full_name(m), "is_self": m["is_self"]} for m in mine]}
+
+
+@router.post("/links/{link_id}/decide")
+async def decide_link(link_id: str, body: DecisionBody, current_user: dict = Depends(get_current_user)):
+    """Only the account the request is ADDRESSED TO can allow, decline or stop sharing."""
+    if not ObjectId.is_valid(link_id):
+        raise HTTPException(status_code=400, detail="Invalid link id")
+    links = links_collection()
+    link = await links.find_one({"_id": ObjectId(link_id), "target_user_id": current_user["id"]})
+    if not link:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    update = {"decided_at": datetime.utcnow()}
+    if body.action == "allow":
+        member_id = body.member_id
+        if member_id:
+            if not ObjectId.is_valid(member_id) or not await get_members_collection().find_one(
+                    {"_id": ObjectId(member_id), "user_id": current_user["id"]}):
+                raise HTTPException(status_code=400, detail="That member is not in your tree")
+        update.update({"status": "approved", "target_member_id": member_id})
+    else:
+        update["status"] = "declined" if body.action == "decline" else "revoked"
+
+    # one decision covers every card the requester linked to this account
+    await links.update_many(
+        {"viewer_user_id": link["viewer_user_id"], "target_user_id": current_user["id"]}, {"$set": update})
+    return {"status": update["status"]}
+
+
+# ══════════════════════════════════════════════════════════════
+# STATS
+# ══════════════════════════════════════════════════════════════
+@router.get("/stats")
+async def get_tree_stats(current_user: dict = Depends(get_current_user)):
+    """Dashboard statistics (generations is computed from the real tree)."""
+    await ensure_self_member(current_user)
+    members_col = get_members_collection()
+    uid = current_user["id"]
+
+    total = await members_col.count_documents({"user_id": uid})
+
+    pipeline = [
+        {"$match": {"user_id": uid}},
+        {"$project": {"rel_count": {"$size": {"$ifNull": ["$relations", []]}}}},
+        {"$group": {"_id": None, "total": {"$sum": "$rel_count"}}},
+    ]
+    rel_result = await members_col.aggregate(pipeline).to_list(1)
+    total_rels = rel_result[0]["total"] // 2 if rel_result else 0   # stored in both directions
+
+    with_dob = {"user_id": uid, "dob": {"$exists": True, "$nin": ["", None]}}
+    oldest = await members_col.find_one(with_dob, sort=[("dob", 1)])
+    youngest = await members_col.find_one(with_dob, sort=[("dob", -1)])
+
+    layout = compute_layout(await _load_members(uid))
+
+    return {
+        "total_members":   total,
+        "total_relations": total_rels,
+        "generations":     layout["generations"],
+        "oldest_member":   f"{oldest['first_name']} {oldest['last_name']}" if oldest else None,
+        "youngest_member": f"{youngest['first_name']} {youngest['last_name']}" if youngest else None,
+    }===== utils\auth.py ===== 
+"""
+utils/auth.py
+─────────────
+FIX: "password cannot be longer than 72 bytes" error.
+
+Cause: passlib is incompatible with newer bcrypt releases (4.1+ / 5.x).
+       During its internal self-test it hashes a >72 byte secret, and the
+       new bcrypt raises ValueError. Our OTP is only 6 digits, so the
+       OTP itself was never the problem.
+
+Fix:   passlib/bcrypt is no longer used. OTPs are now stored as an
+       HMAC-SHA256 digest keyed with SECRET_KEY and bound to the mobile
+       number, and compared with hmac.compare_digest (constant time).
+       The plaintext OTP is still never stored in production.
+
+No new packages needed. You can remove passlib from requirements.txt.
+"""
+
+import hmac
+import hashlib
+import secrets
+import logging
+from datetime import datetime, timedelta
+from typing import Optional
+
+from jose import JWTError, jwt
+from fastapi import Depends, HTTPException
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from bson import ObjectId
+
+from config.settings import (
+    SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES,
+    OTP_EXPIRE_MINUTES, OTP_RESEND_COOLDOWN_SECONDS, OTP_MAX_ATTEMPTS,
+    APP_ENV,
+)
+from config.database import get_otps_collection, get_users_collection
+
+logger   = logging.getLogger(__name__)
+security = HTTPBearer()
+
+
+# ── JWT ───────────────────────────────────────────────────────
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    to_encode = data.copy()
+    expire    = datetime.utcnow() + (
+        expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+    to_encode["exp"] = expire
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def verify_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if not payload.get("user_id"):
+            raise HTTPException(status_code=401, detail="Invalid token payload")
+        return payload
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Token invalid or expired")
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> dict:
+    payload   = verify_token(credentials.credentials)
+    users_col = get_users_collection()
+    user      = await users_col.find_one({"_id": ObjectId(payload["user_id"])})
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    user["id"] = str(user["_id"])
+    del user["_id"]
+    return user
+
+
+# ── OTP ───────────────────────────────────────────────────────
+
+def generate_otp(length: int = 6) -> str:
+    """Cryptographically random numeric OTP."""
+    return "".join(str(secrets.randbelow(10)) for _ in range(length))
+
+
+def _hash_otp(mobile: str, otp: str) -> str:
+    """
+    HMAC-SHA256 of "mobile:otp" keyed with SECRET_KEY.
+    Bound to the mobile number so a hash cannot be reused for another number.
+    """
+    msg = f"{mobile}:{otp}".encode("utf-8")
+    return hmac.new(SECRET_KEY.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _verify_otp_hash(mobile: str, otp: str, stored_hash: str) -> bool:
+    return hmac.compare_digest(_hash_otp(mobile, otp), stored_hash)
+
+
+async def store_otp(mobile: str, otp: str) -> None:
+    """
+    Stores the hashed OTP in MongoDB with expiry, resend cooldown and
+    attempt tracking. Writes plaintext dev_otp ONLY when APP_ENV != production.
+    """
+    otps_col   = get_otps_collection()
+    now        = datetime.utcnow()
+    expires_at = now + timedelta(minutes=OTP_EXPIRE_MINUTES)
+
+    existing = await otps_col.find_one({"mobile": mobile})
+    if existing and not existing.get("used", False):
+        last_sent = existing.get("last_sent_at")
+        if last_sent:
+            elapsed = (now - last_sent).total_seconds()
+            if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+                wait = int(OTP_RESEND_COOLDOWN_SECONDS - elapsed)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Please wait {wait} seconds before requesting a new OTP.",
+                )
+
+    resend_count = (existing.get("resend_count", 0) + 1) if existing else 1
+
+    doc = {
+        "mobile":          mobile,
+        "otp_hash":        _hash_otp(mobile, otp),
+        "expires_at":      expires_at,
+        "used":            False,
+        "resend_count":    resend_count,
+        "last_sent_at":    now,
+        "failed_attempts": 0,
+    }
+
+    if APP_ENV != "production":
+        doc["dev_otp"] = otp
+        logger.warning(f"[DEV] OTP for {mobile}: {otp}  (not sent via SMS)")
+
+    await otps_col.update_one({"mobile": mobile}, {"$set": doc}, upsert=True)
+
+
+async def verify_otp(mobile: str, otp: str) -> bool:
+    """
+    True only if: record exists, not used, not expired, attempts not
+    exhausted, and the HMAC matches. Marks the OTP used on success.
+    """
+    otps_col = get_otps_collection()
+    record   = await otps_col.find_one({"mobile": mobile})
+
+    if not record:
+        return False
+    if record.get("used"):
+        return False
+    if datetime.utcnow() > record["expires_at"]:
+        return False
+
+    if record.get("failed_attempts", 0) >= OTP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many wrong attempts. Request a new OTP.",
+        )
+
+    if not _verify_otp_hash(mobile, otp, record["otp_hash"]):
+        await otps_col.update_one({"mobile": mobile}, {"$inc": {"failed_attempts": 1}})
+        return False
+
+    await otps_col.update_one({"mobile": mobile}, {"$set": {"used": True}})
+    return True
+
+
+async def get_otp_status(mobile: str) -> dict:
+    """Cooldown info for the frontend resend timer."""
+    otps_col = get_otps_collection()
+    record   = await otps_col.find_one({"mobile": mobile})
+    now      = datetime.utcnow()
+
+    if not record:
+        return {"can_resend": True, "wait_seconds": 0, "expired": True,
+                "resend_count": 0, "used": False}
+
+    last_sent = record.get("last_sent_at")
+    elapsed   = (now - last_sent).total_seconds() if last_sent else 9999
+    wait      = max(0, int(OTP_RESEND_COOLDOWN_SECONDS - elapsed))
+
+    return {
+        "can_resend":   wait == 0,
+        "wait_seconds": wait,
+        "expired":      now > record["expires_at"],
+        "resend_count": record.get("resend_count", 0),
+        "used":         record.get("used", False),
+    }
+
+
+async def get_dev_otp(mobile: str) -> Optional[str]:
+    """Plaintext OTP for on-screen display. Returns None in production."""
+    if APP_ENV == "production":
+        return None
+
+    otps_col = get_otps_collection()
+    record   = await otps_col.find_one({"mobile": mobile})
+
+    if not record or record.get("used"):
+        return None
+    if datetime.utcnow() > record["expires_at"]:
+        return None
+
+    return record.get("dev_otp")===== utils\account_access.py ===== 
+"""
+utils/account_access.py   (REPLACED)
+────────────────────────────────────
+Maps a family member to the REAL registered account it stands for — by that account's
+unique MongoDB user id — and decides whether the logged-in user may read that account.
+
+DATABASE
+    users          one document per account              (_id  = the unique user id)
+    members        one document per person               (user_id = the account that owns it)
+    account_links  NEW: one document per link request    (created on first use, no migration)
+
+        viewer_user_id    account that wants to look      (Ram Kumar's user id)
+        viewer_member_id  the card that was clicked        (Priya, inside Ram Kumar's tree)
+        target_user_id    the registered account           (Priya's own user id)   ← the mapping
+        target_member_id  which member of the TARGET's tree is the viewer (for the ROOT badge)
+        status            pending | approved | declined | revoked
+
+PRIVACY — another account's tree is readable ONLY when its owner has consented:
+    • an APPROVED link: the owner clicked "Allow" in her own account, or
+    • the owner's tree already lists the viewer (a member carrying the viewer's mobile number)
+An explicit "declined" / "revoked" always wins.  Nothing is shared by default, typing someone's
+mobile number into a record gives no access, and only the owner can approve a request.
+"""
+
+from bson import ObjectId
+
+from config.database import get_database, get_members_collection, get_users_collection
+
+
+def links_collection():
+    return get_database()["account_links"]
+
+
+def is_mobile(value) -> bool:
+    return isinstance(value, str) and len(value) == 10 and value.isdigit()
+
+
+async def user_by_id(user_id):
+    try:
+        return await get_users_collection().find_one({"_id": ObjectId(user_id)})
+    except Exception:
+        return None
+
+
+async def listed_in_account(viewer: dict, owner_id: str):
+    """The owner's tree already contains a member with the viewer's mobile number (implicit consent)."""
+    if not is_mobile(viewer.get("mobile")):
+        return None
+    return await get_members_collection().find_one({"user_id": owner_id, "mobile": viewer["mobile"]})
+
+
+async def authorized_for_account(viewer: dict, owner_id: str) -> bool:
+    """May `viewer` read the tree of account `owner_id`?"""
+    if owner_id == viewer["id"]:
+        return True
+    links = links_collection()
+    if await links.find_one({"viewer_user_id": viewer["id"], "target_user_id": owner_id, "status": "approved"}):
+        return True
+    if await links.find_one({"viewer_user_id": viewer["id"], "target_user_id": owner_id,
+                             "status": {"$in": ["declined", "revoked"]}}):
+        return False                                   # an explicit "no" beats everything else
+    return await listed_in_account(viewer, owner_id) is not None
+
+
+async def resolve_account(viewer: dict, member: dict):
+    """
+    Which registered account does `member` (a raw record of the viewer's own tree) stand for?
+
+    Returns (status, target_user_document, link_document):
+        linked            account found AND it consented     → its own tree can be opened
+        pending           a request was sent, not answered yet
+        declined          the owner said no (or stopped sharing)
+        not_acknowledged  an account exists (found by the record's mobile) but nothing is allowed yet
+        no_mobile         no mobile on the record and no link made
+        no_account        nobody is registered with that mobile
+    """
+    link = await links_collection().find_one(
+        {"viewer_user_id": viewer["id"], "viewer_member_id": str(member["_id"])})
+    if link:
+        target = await user_by_id(link["target_user_id"])
+        if target:
+            if link["status"] == "approved":
+                return "linked", target, link
+            if link["status"] == "pending":
+                return "pending", target, link
+            return "declined", target, link
+
+    mobile = member.get("mobile")
+    if not is_mobile(mobile):
+        return "no_mobile", None, None
+    target = await get_users_collection().find_one({"mobile": mobile, "is_verified": True})
+    if not target or str(target["_id"]) == viewer["id"]:
+        return "no_account", None, None
+    if await listed_in_account(viewer, str(target["_id"])):
+        return "linked", target, None
+    return "not_acknowledged", target, None===== utils\family_scope.py ===== 
+"""
+utils/family_scope.py   (REPLACED — now strictly "as stored")
+─────────────────────────────────────────────────────────────
+Which people appear when a member's own family tree is opened.
+
+NOTHING IS CALCULATED OR GUESSED. Only relationships that are written in the
+database are followed.  (The previous version also *inferred* people — the other
+parent of a child, brothers and sisters who merely share a parent, a spouse's
+children — which showed relationships that were never stored.  Removed.)
+
+Included, all generations (loops, no depth limit, no recursion):
+    • the member
+    • every ancestor        — followed through stored parent links
+    • every descendant      — followed through stored child links
+    • stored spouses        of the member, of every ancestor and of every descendant
+    • stored brothers / sisters of the member (explicit "Brother" / "Sister" links only)
+    • stored indirect links of the member (uncle, nephew, a directly linked grandparent ...)
+
+Nothing else.  If a relationship is not stored, that person is simply not shown.
+
+Safety: only the members passed in are considered; every walk keeps a visited set,
+so duplicates and cyclic data (A is the parent of B and B the parent of A) cannot
+loop forever; links to members that do not exist are ignored.
+"""
+
+from utils.relations import CHILD_TYPES, PARENT_TYPES
+
+
+def _links(members):
+    ids = {m["id"] for m in members}
+    parents = {i: set() for i in ids}
+    children = {i: set() for i in ids}
+    spouses = {i: set() for i in ids}
+    siblings = {i: set() for i in ids}
+    others = {i: set() for i in ids}
+
+    for m in members:
+        a = m["id"]
+        for rel in m.get("relations") or []:
+            b = str(rel.get("member_id"))
+            t = rel.get("relation_type")
+            if b not in ids or b == a:
+                continue
+            if t in CHILD_TYPES:                 # stored: "a is Son/Daughter of b"
+                parents[a].add(b)
+                children[b].add(a)
+            elif t in PARENT_TYPES:              # stored: "a is Father/Mother of b"
+                parents[b].add(a)
+                children[a].add(b)
+            elif t == "Spouse":
+                spouses[a].add(b)
+                spouses[b].add(a)
+            elif t in ("Brother", "Sister"):
+                siblings[a].add(b)
+                siblings[b].add(a)
+            else:                                # Uncle, Aunt, Nephew, direct Grandfather ...
+                others[a].add(b)
+                others[b].add(a)
+    return ids, parents, children, spouses, siblings, others
+
+
+def _walk(start, step):
+    """Everything reachable from `start` by following `step` — iterative, visited-set protected."""
+    seen = {start}
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        for nxt in step.get(node, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def family_ids(focus_id, members):
+    """Ids (in the original member order) of everyone stored in `focus_id`'s family tree."""
+    ids, parents, children, spouses, siblings, others = _links(members)
+    if focus_id not in ids:
+        return []
+
+    ancestors = _walk(focus_id, parents) - {focus_id}
+    descendants = _walk(focus_id, children) - {focus_id}
+
+    included = {focus_id} | ancestors | descendants
+    included |= {s for person in list(included) for s in spouses[person]}   # stored spouses
+    included |= siblings[focus_id]                                           # stored siblings
+    included |= others[focus_id]                                             # stored indirect links
+    return [m["id"] for m in members if m["id"] in included]===== utils\self_member.py ===== 
+"""
+utils/self_member.py   (NEW FILE)
+─────────────────────────────────
+Makes the logged-in user the ROOT of their own family tree, automatically.
+
+ensure_self_member(user) creates ONE member document flagged is_self=True
+(built from the registration details) if it does not exist yet, and returns it.
+It is safe to call many times — it never creates a second root.
+Called:
+  • after OTP verification (login / registration)
+  • when the tree is loaded  (so accounts created BEFORE this update also get a root)
+"""
+
+from datetime import datetime
+from config.database import get_members_collection
+
+
+def _split_name(full_name: str, family_name: str):
+    parts = (full_name or "").split()
+    if not parts:
+        return "Me", family_name or ""
+    first = parts[0]
+    last = " ".join(parts[1:]) or (family_name or "")
+    return first, last
+
+
+async def ensure_self_member(user: dict) -> dict:
+    """`user` may be the raw users document (_id) or the dict from get_current_user (id)."""
+    members = get_members_collection()
+    user_id = str(user.get("id") or user.get("_id"))
+
+    existing = await members.find_one({"user_id": user_id, "is_self": True})
+    if existing:
+        return existing
+
+    first, last = _split_name(user.get("full_name"), user.get("family_name"))
+    now = datetime.utcnow()
+    doc = {
+        "user_id":    user_id,
+        "is_self":    True,                      # ← marks the root
+        "first_name": first,
+        "last_name":  last,
+        "gender":     user.get("gender") or "Other",
+        "dob":        user.get("dob") or "",
+        "mobile":     user.get("mobile"),
+        "email":      None,
+        "occupation": None,
+        "status":     "Unmarried",
+        "city":       None,
+        "state":      None,
+        "notes":      "This is you — the root of your family tree.",
+        "photo_url":  None,
+        "relations":  [],
+        "created_at": now,
+        "updated_at": now,
+    }
+    # one atomic upsert so two simultaneous requests cannot create two roots
+    await members.update_one(
+        {"user_id": user_id, "is_self": True},
+        {"$setOnInsert": doc},
+        upsert=True,
+    )
+    return await members.find_one({"user_id": user_id, "is_self": True})===== utils\relations.py ===== 
+"""
+utils/relations.py   (NEW FILE)
+───────────────────────────────
+Shared relation rules used by the members routes and the tree layout.
+
+Convention used everywhere in the database:
+    member A has an entry {member_id: B, relation_type: T}
+    means:  "A is T of B"
+
+    Example: Rohit has {member_id: Arvind, relation_type: "Son"}
+             → Rohit is Son of Arvind.
+"""
+
+# Relations that can only be a male / only a female person
+MALE_ONLY   = {"Son", "Father", "Brother", "Grandfather", "Grandson", "Uncle", "Nephew"}
+FEMALE_ONLY = {"Daughter", "Mother", "Sister", "Grandmother", "Granddaughter", "Aunt", "Niece"}
+
+CHILD_TYPES  = {"Son", "Daughter"}      # "A is Son of B"    → B is A's parent
+PARENT_TYPES = {"Father", "Mother"}     # "A is Father of B" → A is B's parent
+
+
+def gender_conflict(relation: str, gender: str):
+    """
+    Returns an error message if the person's gender contradicts the relation
+    (e.g. a 'Father' who is Female). Gender 'Other' is always accepted.
+    Returns None when everything is fine.
+    """
+    if gender == "Female" and relation in MALE_ONLY:
+        return f"A {relation} must be Male. Change the gender or choose another relation."
+    if gender == "Male" and relation in FEMALE_ONLY:
+        return f"A {relation} must be Female. Change the gender or choose another relation."
+    return None
+
+
+def reverse_relation(relation: str, owner_gender: str) -> str:
+    """
+    Given  "A is <relation> of B"  returns what B is of A.
+    `owner_gender` is B's gender (B is the one who receives the reverse entry).
+
+    The OLD code always answered "Father" for Son/Daughter and "Son" for
+    Mother — so a mother was stored as a "Father". That is fixed here.
+    """
+    female = owner_gender == "Female"
+    if relation in ("Son", "Daughter"):
+        return "Mother" if female else "Father"
+    if relation in ("Father", "Mother"):
+        return "Daughter" if female else "Son"
+    if relation == "Spouse":
+        return "Spouse"
+    if relation in ("Brother", "Sister"):
+        return "Sister" if female else "Brother"
+    if relation in ("Grandfather", "Grandmother"):
+        return "Granddaughter" if female else "Grandson"
+    if relation in ("Grandson", "Granddaughter"):
+        return "Grandmother" if female else "Grandfather"
+    if relation in ("Uncle", "Aunt"):
+        return "Niece" if female else "Nephew"
+    if relation in ("Nephew", "Niece"):
+        return "Aunt" if female else "Uncle"
+    return relation===== utils\otp_service.py ===== 
+"""
+utils/otp_service.py
+────────────────────
+FIXES:
+  1. Dev fallback now triggers when APP_ENV=development regardless of
+     whether FAST2SMS_API_KEY is set. In development, OTP is always
+     stored in MongoDB and shown on screen — no SMS needed.
+  2. Fast2SMS is only called when APP_ENV=production AND key is configured.
+  3. Twilio is only called when APP_ENV=production AND Twilio vars are set.
+  4. Clear error messages for every failure mode.
+"""
+
+import httpx
+import logging
+from config.settings import (
+    APP_ENV, SMS_PROVIDER,
+    FAST2SMS_API_KEY,
+    TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _clean_mobile(mobile: str) -> str | None:
+    """Strip spaces, dashes, country code. Return 10-digit string or None."""
+    m = mobile.strip().replace(" ", "").replace("-", "")
+    if m.startswith("+91"):
+        m = m[3:]
+    if m.startswith("91") and len(m) == 12:
+        m = m[2:]
+    return m if (m.isdigit() and len(m) == 10) else None
+
+
+def _fast2sms_configured() -> bool:
+    """Returns True only if a real (non-placeholder) Fast2SMS key is set."""
+    bad = {"", "your_fast2sms_api_key_here", "CHANGEME", "changeme",
+           "your_fast2sms_api_key", "paste_your_key_here"}
+    return bool(FAST2SMS_API_KEY and FAST2SMS_API_KEY.strip() not in bad)
+
+
+def _twilio_configured() -> bool:
+    """Returns True only if all Twilio vars are set and non-placeholder."""
+    bad = {"", "your_twilio_account_sid_here", "CHANGEME",
+           "your_twilio_sid_here", "ACxxxxxxxxxxxxxxxx"}
+    return bool(
+        TWILIO_ACCOUNT_SID and TWILIO_ACCOUNT_SID not in bad
+        and TWILIO_AUTH_TOKEN and TWILIO_AUTH_TOKEN not in {"", "your_twilio_auth_token_here"}
+        and TWILIO_FROM_NUMBER and TWILIO_FROM_NUMBER not in {"", "+1xxxxxxxxxx"}
+    )
+
+
+async def send_otp_sms(mobile: str, otp: str) -> bool:
+    """
+    Send OTP SMS. Returns True on success, False on failure.
+
+    Routing logic:
+    ─────────────
+    APP_ENV=development (any key config):
+      → Always use dev fallback (print to console + store in MongoDB)
+      → Returns True immediately — no SMS sent
+      → Frontend fetches OTP from GET /api/auth/dev-otp and shows it
+
+    APP_ENV=production + Fast2SMS configured:
+      → Call Fast2SMS API (route=q)
+
+    APP_ENV=production + Twilio configured:
+      → Call Twilio API
+
+    APP_ENV=production + nothing configured:
+      → Log critical error, return False → caller raises 503
+    """
+    clean = _clean_mobile(mobile)
+    if not clean:
+        logger.error(f"send_otp_sms: invalid mobile number format: '{mobile}'")
+        return False
+
+    # ── DEVELOPMENT MODE: always skip SMS ────────────────────
+    # OTP is stored in MongoDB with dev_otp field by store_otp().
+    # Frontend fetches it from GET /api/auth/dev-otp and shows on screen.
+    if APP_ENV != "production":
+        logger.warning(
+            f"[DEV] OTP for +91{clean} → {otp} "
+            f"(no SMS sent — check browser or GET /api/auth/dev-otp)"
+        )
+        print(f"\n{'='*54}")
+        print(f"  [DEV MODE] OTP for +91{clean}:  {otp}")
+        print(f"  Open browser → Registration/Login page to see it.")
+        print(f"  Or: GET http://localhost:8000/api/auth/dev-otp?mobile={clean}")
+        print(f"{'='*54}\n")
+        return True   # always succeeds in dev
+
+    # ── PRODUCTION: must use real SMS provider ────────────────
+    f2s  = _fast2sms_configured()
+    twil = _twilio_configured()
+
+    if not f2s and not twil:
+        logger.critical(
+            "PRODUCTION: No SMS provider configured! "
+            "Set FAST2SMS_API_KEY or TWILIO_* vars in backend/.env"
+        )
+        return False
+
+    if SMS_PROVIDER == "twilio" and twil:
+        return await _twilio(clean, otp)
+    if f2s:
+        return await _fast2sms(clean, otp)
+    if twil:
+        return await _twilio(clean, otp)
+
+    return False
+
+
+async def _fast2sms(mobile: str, otp: str) -> bool:
+    """
+    Fast2SMS Quick SMS (route=q).
+    Use route=q NOT route=otp (otp route needs DLT registration).
+    Get API key: https://www.fast2sms.com/dashboard → Dev API
+    """
+    msg = f"Your Vanshavad OTP is {otp}. Valid for 5 minutes. Do not share."
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as c:
+            r    = await c.get(
+                "https://www.fast2sms.com/dev/bulkV2",
+                headers={"authorization": FAST2SMS_API_KEY},
+                params={
+                    "route":    "q",
+                    "message":  msg,
+                    "language": "english",
+                    "flash":    "0",
+                    "numbers":  mobile,
+                },
+            )
+            data = r.json()
+            logger.info(f"Fast2SMS response for +91{mobile}: {data}")
+
+            if data.get("return") is True:
+                logger.info(f"Fast2SMS: OTP sent to +91{mobile}")
+                return True
+
+            # Diagnose common errors
+            errmsg = str(data.get("message", data)).lower()
+            if "authorization" in errmsg:
+                logger.error("Fast2SMS: API key is invalid. Regenerate at fast2sms.com/dashboard")
+            elif "insufficient" in errmsg or "balance" in errmsg:
+                logger.error("Fast2SMS: Wallet balance is zero. Recharge at fast2sms.com")
+            elif "dnd" in errmsg or "block" in errmsg:
+                logger.error(f"Fast2SMS: +91{mobile} is on DND list. Try another number.")
+            else:
+                logger.error(f"Fast2SMS: Unknown error: {data}")
+            return False
+
+    except httpx.TimeoutException:
+        logger.error("Fast2SMS: Request timed out after 12s")
+        return False
+    except Exception as e:
+        logger.error(f"Fast2SMS: Unexpected error: {e}")
+        return False
+
+
+async def _twilio(mobile: str, otp: str) -> bool:
+    """
+    Twilio SMS API.
+    Trial accounts can only send to verified numbers.
+    """
+    msg = f"Your Vanshavad OTP is {otp}. Valid for 5 minutes."
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as c:
+            r    = await c.post(
+                url,
+                auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+                data={"From": TWILIO_FROM_NUMBER, "To": f"+91{mobile}", "Body": msg}
+            )
+            data = r.json()
+            if r.status_code in (200, 201) and data.get("sid"):
+                logger.info(f"Twilio: OTP sent to +91{mobile}, SID={data['sid']}")
+                return True
+            logger.error(f"Twilio error: {data.get('message', data)}")
+            return False
+    except httpx.TimeoutException:
+        logger.error("Twilio: Request timed out")
+        return False
+    except Exception as e:
+        logger.error(f"Twilio: Unexpected error: {e}")
+        return False===== fix_index.py ===== 
+"""
+fix_index.py
+────────────
+One-time script to drop the bad unique email index from MongoDB.
+Run once from your backend folder:
+
+    cd D:\project\Vanshavad\backend
+    venv\Scripts\activate
+    python fix_index.py
+
+Safe to run multiple times — if the index doesn't exist, it just prints a message.
+"""
+
+import asyncio
+from motor.motor_asyncio import AsyncIOMotorClient
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+
+MONGODB_URL   = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
+DATABASE_NAME = os.getenv("DATABASE_NAME", "vanshavad")
+
+
+async def fix():
+    print(f"Connecting to MongoDB: {MONGODB_URL[:40]}...")
+    client = AsyncIOMotorClient(MONGODB_URL)
+    db     = client[DATABASE_NAME]
+    users  = db["users"]
+
+    # List all current indexes
+    print("\nCurrent indexes on users collection:")
+    async for idx in users.list_indexes():
+        print(f"  {idx['name']}: {idx['key']}")
+
+    # Drop the bad unique email index if it exists
+    try:
+        await users.drop_index("email_1")
+        print("\n✅ Dropped bad index: email_1")
+    except Exception as e:
+        if "index not found" in str(e).lower() or "27" in str(e):
+            print("\n✅ Index email_1 does not exist — nothing to drop.")
+        else:
+            print(f"\n⚠️  Could not drop email_1: {e}")
+
+    # Also drop mobile_1 unique index if present (same issue for mobile)
+    try:
+        await users.drop_index("mobile_1")
+        print("✅ Dropped index: mobile_1 (will be recreated as non-unique)")
+    except Exception:
+        pass   # fine if it doesn't exist
+
+    # Recreate mobile index as NON-unique (we need it for fast lookup)
+    await users.create_index("mobile", unique=False, sparse=True)
+    print("✅ Created non-unique index on mobile field")
+
+    # List indexes after fix
+    print("\nIndexes after fix:")
+    async for idx in users.list_indexes():
+        print(f"  {idx['name']}: {idx['key']}")
+
+    client.close()
+    print("\n✅ Done. You can now register multiple users.")
+
+
+if __name__ == "__main__":
+    asyncio.run(fix())===== diagnose_tree_links.py ===== 
+"""
+diagnose_tree_links.py   (UPDATED — put it in the backend folder; it only READS)
+
+    cd D:\\project\\Vanshavad\\backend
+    venv\\Scripts\\activate
+    python diagnose_tree_links.py 9222222222          <- the logged-in user's mobile number
+
+For every member card in that account it shows what happens when the card is clicked:
+    • which REGISTERED account (unique user id) the card maps to — from an explicit link request,
+      or from the mobile number saved on the record
+    • whether that account has CONSENTED (approved link, or its tree already lists you)
+    • therefore whether you see "their own account's tree" or "the relationships stored for them"
+"""
+
+import os
+import sys
+
+
+def _mobile(v):
+    return isinstance(v, str) and len(v) == 10 and v.isdigit()
+
+
+def diagnose(db, viewer_mobile):
+    users, members, links = db["users"], db["members"], db["account_links"]
+    viewer = users.find_one({"mobile": viewer_mobile})
+    if not viewer:
+        print(f"No account is registered with mobile {viewer_mobile}.")
+        return
+    vid = str(viewer["_id"])
+    mine = list(members.find({"user_id": vid}))
+    print(f"\nAccount: {viewer.get('full_name')} ({viewer_mobile})   user_id = {vid}   {len(mine)} member record(s)\n")
+    print(f"{'Member':<22}{'Maps to account (user_id)':<34}{'Consent':<18}Clicking the card shows")
+    print("-" * 110)
+    for m in sorted(mine, key=lambda x: (not x.get("is_self"), x.get("created_at") or 0)):
+        name = f"{m.get('first_name', '')} {m.get('last_name', '')}".strip()
+        if m.get("is_self"):
+            print(f"{name:<22}{'(you)':<34}{'—':<18}the MAIN tree")
+            continue
+        link = links.find_one({"viewer_user_id": vid, "viewer_member_id": str(m["_id"])})
+        target = None
+        if link:
+            target = users.find_one({"_id": __import__("bson").ObjectId(link["target_user_id"])})
+        elif _mobile(m.get("mobile")):
+            t = users.find_one({"mobile": m["mobile"], "is_verified": True})
+            target = t if t and str(t["_id"]) != vid else None
+        if not target:
+            why = "no mobile saved and no link request" if not _mobile(m.get("mobile")) and not link else "nobody registered with that number"
+            print(f"{name:<22}{'—':<34}{'—':<18}only the relationships stored for them  ({why})")
+            continue
+        tid = str(target["_id"])
+        n = members.count_documents({"user_id": tid})
+        listed = members.find_one({"user_id": tid, "mobile": viewer_mobile})
+        if link and link["status"] in ("declined", "revoked"):
+            consent, shows = "DECLINED", "only stored relationships — the owner said no"
+        elif link and link["status"] == "approved":
+            consent, shows = "approved", f"their OWN account tree ({n} people)"
+        elif listed:
+            consent, shows = "tree lists you", f"their OWN account tree ({n} people)"
+        elif link and link["status"] == "pending":
+            consent, shows = "request pending", "only stored relationships — waiting for them to allow it"
+        else:
+            consent, shows = "none yet", "only stored relationships — press 'Send request' on the card"
+        print(f"{name:<22}{tid:<34}{consent:<18}{shows}")
+    print("\nNothing was changed.  Another account's tree opens only after its owner allows it.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: python diagnose_tree_links.py <your 10-digit mobile>")
+    from dotenv import load_dotenv
+    from pymongo import MongoClient
+    load_dotenv()
+    client = MongoClient(os.getenv("MONGODB_URL"))
+    diagnose(client[os.getenv("DATABASE_NAME", "vanshavad")], sys.argv[1])

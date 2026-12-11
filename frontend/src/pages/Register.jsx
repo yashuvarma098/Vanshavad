@@ -23,6 +23,8 @@ const DEMO_NUMBERS = [
   { number: '567890123456', name: 'Priya Sharma',    dob: '1972-10-18' },
   { number: '678901234567', name: 'Rohit Sharma',    dob: '1995-03-14' },
   { number: '452684588554', name: 'Meera Sharma',    dob: '1999-12-08' },
+  { number: "789012345678", name: "Ravindra Jogelar", dob: "1979-06-24" },
+  
 ];
 
 const STEPS = ['Identity check', 'Personal details', 'OTP verification'];

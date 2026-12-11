@@ -29,6 +29,7 @@ from routes.members      import router as members_router
 from routes.tree         import router as tree_router
 from routes.photos       import router as photos_router
 from routes.certificates import router as certificates_router
+from routes.trees       import router as trees_router
 
 
 # ── Create FastAPI app ────────────────────────────────────────
@@ -79,6 +80,7 @@ app.include_router(members_router)       # /api/members/*
 app.include_router(tree_router)          # /api/tree/*
 app.include_router(photos_router)        # /api/photos/*
 app.include_router(certificates_router)  # /api/certificate/*
+app.include_router(trees_router)         # /api/trees/*   (multi-tree)
 
 
 # ── Health check endpoint ─────────────────────────────────────

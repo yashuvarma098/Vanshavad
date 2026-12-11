@@ -55,6 +55,9 @@ def get_otps_collection():
 def get_certificates_collection():
     return get_database()["certificates"]
 
+def get_trees_collection():
+    return get_database()["trees"]
+
 
 async def ensure_indexes():
     """
@@ -166,5 +169,19 @@ async def ensure_indexes():
         background=True,
     )
     logger.info("✅ Created members text search index")
+
+    #---Multi-tree support (additive - nothing existing is changed)---
+    await members.create_index("tree_id", background=True, name="member_tree_id")
+    trees = db["trees"]
+
+    await trees.create_index("tree_id", unique=True, background=True, name="tree_id_unique")
+    await trees.create_index("owner_id", background=True, name="tree_owner_id")
+
+    #at most one default tree per owner
+    await trees.create_index(
+        "owner_id", unique=True, background=True, name="one_default_tree_per_owner", partialFilterExpression={"is_default": True},
+    
+    )
+    logger.info("Created trees indexes")
 
     logger.info("✅ All MongoDB indexes verified and correct")
