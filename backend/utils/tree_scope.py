@@ -24,6 +24,7 @@ from bson import ObjectId
 from fastapi import HTTPException
 
 from config.database import get_members_collection, get_trees_collection
+from utils.self_member import ensure_self_member
 
 
 def _default_name(user: dict) -> str:
@@ -78,3 +79,40 @@ async def resolve_tree_id(user: dict, tree_id: Optional[str] = None) -> str:
     if tree_id:
         return (await get_owned_tree(user, tree_id))["tree_id"]
     return (await ensure_default_tree(user))["tree_id"]
+
+
+async def get_tree_context(user: dict, tree_id: Optional[str] = None) -> dict:
+    """
+    Everything a tree-aware route needs, with ownership already checked:
+
+        {"tree": <trees doc>, "tree_id": str, "is_default": bool, "root": <members doc>}
+
+    • no tree_id  → the user's default tree  (root = the account's own is_self card, as before)
+    • tree_id     → that tree, only if the user owns it (404 otherwise); its root is the card
+                    stored in trees.root_member_id
+    """
+    await ensure_self_member(user)                 # the account's own root card always exists (unchanged rule)
+    default = await ensure_default_tree(user)      # also stamps tree_id on any member that has none
+
+    if not tree_id or tree_id == default["tree_id"]:
+        root = await get_members_collection().find_one({"user_id": user["id"], "is_self": True})
+        return {"tree": default, "tree_id": default["tree_id"], "is_default": True, "root": root}
+
+    tree = await get_owned_tree(user, tree_id)
+    root = None
+    if tree.get("root_member_id") and ObjectId.is_valid(tree["root_member_id"]):
+        root = await get_members_collection().find_one(
+            {"_id": ObjectId(tree["root_member_id"]), "user_id": user["id"], "tree_id": tree["tree_id"]})
+    if not root:
+        raise HTTPException(status_code=404, detail="This family tree has no root person")
+    return {"tree": tree, "tree_id": tree["tree_id"], "is_default": False, "root": root}
+
+
+async def root_member_override(tree_id: Optional[str]) -> Optional[str]:
+    """For a NON-default tree: the id (string) of its root card. For the default tree / unknown: None."""
+    if not tree_id:
+        return None
+    t = await get_trees_collection().find_one({"tree_id": tree_id}, {"is_default": 1, "root_member_id": 1})
+    if t and not t.get("is_default"):
+        return t.get("root_member_id")
+    return None

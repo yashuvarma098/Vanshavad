@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Literal, Optional
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from config.database import get_members_collection, get_users_collection
@@ -33,6 +33,8 @@ from utils.auth import get_current_user
 from utils.family_scope import family_ids
 from utils.self_member import ensure_self_member
 from utils.tree_layout import compute_layout
+from utils.tree_scope import get_tree_context, root_member_override
+from config.database import get_trees_collection
 
 router = APIRouter(prefix="/api/tree", tags=["Family Tree"])
 
@@ -48,15 +50,28 @@ COLORS = {
 }
 
 
-async def _load_members(user_id: str):
-    """Every member of ONE account (members.user_id == that account's unique user id)."""
-    cursor = get_members_collection().find({"user_id": user_id}).sort("created_at", 1)
+async def _default_tree_id(user_id: str):
+    """tree_id of an account's default (main) tree, or None if it has none yet."""
+    t = await get_trees_collection().find_one({"owner_id": user_id, "is_default": True}, {"tree_id": 1})
+    return t["tree_id"] if t else None
+
+
+async def _load_members(user_id: str, tree_id=None, root_member_id=None):
+    """
+    Every member of ONE tree of ONE account (members.user_id == that account's unique user id).
+    tree_id=None keeps the old behaviour (all of the account's members).
+    root_member_id is given only for a non-default tree: that card is shown as the tree's root.
+    """
+    flt = {"user_id": user_id}
+    if tree_id:
+        flt["tree_id"] = tree_id
+    cursor = get_members_collection().find(flt).sort("created_at", 1)
     members = []
     async for m in cursor:
         members.append({
             "id":         str(m["_id"]),
             "gender":     m.get("gender"),
-            "is_self":    bool(m.get("is_self")),          # True only for that account's own root record
+            "is_self":    (str(m["_id"]) == root_member_id) if root_member_id else bool(m.get("is_self")),
             "first_name": m.get("first_name", ""),
             "last_name":  m.get("last_name", ""),
             "occupation": m.get("occupation") or "",
@@ -131,9 +146,10 @@ def _full_name(doc) -> str:
 
 
 async def _tree_payload(current_user, owner_id, center_id, *, whole_account, foreign, source, center_label,
-                        link_status=None, notice=None, highlight_member_id=None, account_user_id=None):
-    """Builds the nodes / edges of ONE account's tree, centred on `center_id`."""
-    members = await _load_members(owner_id)
+                        link_status=None, notice=None, highlight_member_id=None, account_user_id=None,
+                        tree_id=None, root_member_id=None):
+    """Builds the nodes / edges of ONE tree of ONE account, centred on `center_id`."""
+    members = await _load_members(owner_id, tree_id, root_member_id)
     ids = {m["id"] for m in members}
     if not members or center_id not in ids:
         raise HTTPException(status_code=404, detail="Member not found in your family tree")
@@ -168,6 +184,7 @@ async def _tree_payload(current_user, owner_id, center_id, *, whole_account, for
 
     main_root = await get_members_collection().find_one({"user_id": current_user["id"], "is_self": True})
     return {
+        "tree_id":         tree_id,
         "root_id":         center_id,                      # centre of THIS view
         "main_root_id":    str(main_root["_id"]) if main_root else None,
         "source":          source,                         # own_account | linked_account
@@ -208,13 +225,22 @@ def _notice(status, member):
 # MAIN TREE
 # ══════════════════════════════════════════════════════════════
 @router.get("")
-async def get_family_tree(current_user: dict = Depends(get_current_user)):
-    """The MAIN tree. The logged-in user is always its root (created automatically if missing)."""
-    await ensure_self_member(current_user)
-    members = await _load_members(current_user["id"])
+async def get_family_tree(
+    tree_id: Optional[str] = Query(None, description="Which of your family trees (default: your main tree)"),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    One of MY family trees (ownership checked). With no tree_id: the MAIN tree, whose root is the
+    logged-in user (created automatically if missing).
+    """
+    ctx = await get_tree_context(current_user, tree_id)
+    members = await _load_members(
+        current_user["id"], ctx["tree_id"], None if ctx["is_default"] else str(ctx["root"]["_id"]))
     layout = compute_layout(members)
     nodes, edges = _serialize(members, layout)
     return {
+        "tree_id":       ctx["tree_id"],
+        "tree_name":     ctx["tree"]["name"],
         "root_id":       layout["root_id"],
         "nodes":         nodes,
         "edges":         edges,
@@ -250,25 +276,31 @@ async def get_member_family_tree(member_id: str, current_user: dict = Depends(ge
         raise not_found
     await ensure_self_member(current_user)
 
+    doc_tree = doc.get("tree_id")
+    root_override = await root_member_override(doc_tree)           # set only for a non-default tree
+    is_root = bool(doc.get("is_self")) or (root_override == member_id)
+
     link_status, notice = None, None
-    if not foreign and not doc.get("is_self"):
+    if not foreign and not is_root:
         link_status, target, link = await resolve_account(current_user, doc)
         if link_status == "linked":
             target_id = str(target["_id"])
-            members = await _load_members(target_id)
+            target_tree = await _default_tree_id(target_id)         # a linked account shares its MAIN tree
+            members = await _load_members(target_id, target_tree)
             if members:
                 return await _tree_payload(
                     current_user, target_id, _center_of(members), whole_account=True, foreign=True,
                     source="linked_account", center_label="Tree owner", link_status="linked",
-                    highlight_member_id=(link or {}).get("target_member_id"), account_user_id=target_id)
+                    highlight_member_id=(link or {}).get("target_member_id"), account_user_id=target_id,
+                    tree_id=target_tree)
             link_status = "no_account"
         notice = _notice(link_status, doc)
 
     return await _tree_payload(
         current_user, owner_id, member_id,
-        whole_account=bool(doc.get("is_self")) and not foreign, foreign=foreign,
+        whole_account=is_root and not foreign, foreign=foreign,
         source="own_account", center_label="Selected member",
-        link_status=link_status, notice=notice)
+        link_status=link_status, notice=notice, tree_id=doc_tree, root_member_id=root_override)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -286,7 +318,8 @@ async def get_account_tree(user_id: str, current_user: dict = Depends(get_curren
     target = await user_by_id(user_id)
     if not target or not await authorized_for_account(current_user, user_id):
         raise HTTPException(status_code=404, detail="Account not found or not shared with you")
-    members = await _load_members(user_id)
+    acct_tree = await _default_tree_id(user_id)                    # an account is shared by its MAIN tree
+    members = await _load_members(user_id, acct_tree)
     link = await links_collection().find_one(
         {"viewer_user_id": current_user["id"], "target_user_id": user_id, "status": "approved"})
     mine = user_id == current_user["id"]
@@ -294,7 +327,7 @@ async def get_account_tree(user_id: str, current_user: dict = Depends(get_curren
         current_user, user_id, _center_of(members), whole_account=True, foreign=not mine,
         source="own_account" if mine else "linked_account", center_label="Tree owner",
         link_status=None if mine else "linked",
-        highlight_member_id=(link or {}).get("target_member_id"), account_user_id=user_id)
+        highlight_member_id=(link or {}).get("target_member_id"), account_user_id=user_id, tree_id=acct_tree)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -356,7 +389,7 @@ async def request_link(body: LinkRequestBody, current_user: dict = Depends(get_c
 async def incoming_links(current_user: dict = Depends(get_current_user)):
     """Requests addressed to ME, plus who I already share my tree with."""
     await ensure_self_member(current_user)
-    mine = await _load_members(current_user["id"])
+    mine = await _load_members(current_user["id"], await _default_tree_id(current_user["id"]))
     out = []
     async for link in links_collection().find({"target_user_id": current_user["id"]}).sort("created_at", -1):
         requester = await user_by_id(link["viewer_user_id"])
@@ -410,29 +443,35 @@ async def decide_link(link_id: str, body: DecisionBody, current_user: dict = Dep
 # STATS
 # ══════════════════════════════════════════════════════════════
 @router.get("/stats")
-async def get_tree_stats(current_user: dict = Depends(get_current_user)):
-    """Dashboard statistics (generations is computed from the real tree)."""
-    await ensure_self_member(current_user)
+async def get_tree_stats(
+    tree_id: Optional[str] = Query(None, description="Which of your family trees (default: your main tree)"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Dashboard statistics of ONE tree (generations is computed from the real tree)."""
+    ctx = await get_tree_context(current_user, tree_id)
     members_col = get_members_collection()
     uid = current_user["id"]
+    scope = {"user_id": uid, "tree_id": ctx["tree_id"]}
 
-    total = await members_col.count_documents({"user_id": uid})
+    total = await members_col.count_documents(scope)
 
     pipeline = [
-        {"$match": {"user_id": uid}},
+        {"$match": scope},
         {"$project": {"rel_count": {"$size": {"$ifNull": ["$relations", []]}}}},
         {"$group": {"_id": None, "total": {"$sum": "$rel_count"}}},
     ]
     rel_result = await members_col.aggregate(pipeline).to_list(1)
     total_rels = rel_result[0]["total"] // 2 if rel_result else 0   # stored in both directions
 
-    with_dob = {"user_id": uid, "dob": {"$exists": True, "$nin": ["", None]}}
+    with_dob = {**scope, "dob": {"$exists": True, "$nin": ["", None]}}
     oldest = await members_col.find_one(with_dob, sort=[("dob", 1)])
     youngest = await members_col.find_one(with_dob, sort=[("dob", -1)])
 
-    layout = compute_layout(await _load_members(uid))
+    layout = compute_layout(await _load_members(
+        uid, ctx["tree_id"], None if ctx["is_default"] else str(ctx["root"]["_id"])))
 
     return {
+        "tree_id":         ctx["tree_id"],
         "total_members":   total,
         "total_relations": total_rels,
         "generations":     layout["generations"],

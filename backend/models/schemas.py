@@ -150,6 +150,7 @@ class MemberResponse(BaseModel):
     relations:   List[dict] = []
     user_id:     str
     is_self:     bool = False        # True for the logged-in user (tree root)
+    tree_id:     Optional[str] = None
     created_at:  datetime
 
 class MemberListResponse(BaseModel):

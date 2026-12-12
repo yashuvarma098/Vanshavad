@@ -4,7 +4,7 @@ routes/trees.py   (NEW FILE)
 Manage a user's family trees. Every route is scoped to the logged-in user.
 
   GET    /api/trees                 my trees (with member counts)
-  POST   /api/trees                 create a new, empty tree
+  POST   /api/trees                 create a new tree (with its root person — the person the tree starts from)
   GET    /api/trees/{tree_id}       one of my trees
   PUT    /api/trees/{tree_id}       rename / change description
   DELETE /api/trees/{tree_id}       delete a tree and ITS members  (the default tree cannot be deleted)
@@ -15,7 +15,7 @@ Members of a tree are handled by the existing /api/members and /api/tree routes 
 
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
@@ -33,6 +33,11 @@ MAX_TREES_PER_USER = 20
 class TreeCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     description: Optional[str] = Field(None, max_length=300)
+    # the person this tree starts from (e.g. "Maternal grandfather"); other people are added around him / her
+    root_first_name: str = Field(..., min_length=1, max_length=60)
+    root_last_name:  str = Field("", max_length=60)
+    root_gender:     Literal["Male", "Female", "Other"]
+    root_dob:        Optional[str] = None
 
 
 class TreeUpdate(BaseModel):
@@ -47,6 +52,7 @@ def _out(t: dict, member_count: int) -> dict:
         "name":         t["name"],
         "description":  t.get("description"),
         "is_default":   bool(t.get("is_default")),
+        "root_member_id": t.get("root_member_id"),
         "member_count": member_count,
         "created_at":   t.get("created_at"),
         "updated_at":   t.get("updated_at"),
@@ -83,10 +89,20 @@ async def create_tree(body: TreeCreate, current_user: dict = Depends(get_current
                              "name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}):
         raise HTTPException(status_code=409, detail="You already have a tree with this name.")
     oid, now = ObjectId(), datetime.utcnow()
-    doc = {"_id": oid, "tree_id": str(oid), "owner_id": current_user["id"], "name": name,
-           "description": body.description, "is_default": False, "created_at": now, "updated_at": now}
+    tid = str(oid)
+    root = await get_members_collection().insert_one({
+        "user_id": current_user["id"], "tree_id": tid, "is_self": False,
+        "first_name": body.root_first_name.strip(), "last_name": body.root_last_name.strip(),
+        "gender": body.root_gender, "dob": body.root_dob or "", "mobile": None, "email": None,
+        "occupation": None, "status": "Unmarried", "city": None, "state": None,
+        "notes": f"Root of the tree “{name}”.", "photo_url": None, "relations": [],
+        "created_at": now, "updated_at": now,
+    })
+    doc = {"_id": oid, "tree_id": tid, "owner_id": current_user["id"], "name": name,
+           "description": body.description, "is_default": False, "root_member_id": str(root.inserted_id),
+           "created_at": now, "updated_at": now}
     await trees.insert_one(doc)
-    return _out(doc, 0)
+    return _out(doc, 1)
 
 
 @router.get("/{tree_id}")

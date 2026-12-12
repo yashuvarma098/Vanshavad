@@ -25,6 +25,8 @@ from config.database import get_members_collection
 from utils.auth import get_current_user
 from utils.relations import gender_conflict, reverse_relation
 from utils.self_member import ensure_self_member
+from utils.tree_scope import ensure_default_tree, get_tree_context
+from config.database import get_trees_collection
 
 router = APIRouter(prefix="/api/members", tags=["Members"])
 
@@ -37,6 +39,13 @@ def serialize_member(m: dict) -> dict:
     for rel in m.get("relations", []):
         if "member_id" in rel:
             rel["member_id"] = str(rel["member_id"])
+    return m
+
+
+def _mark_root(m: dict, ctx: dict) -> dict:
+    """Display only: the root card of a NON-default tree is shown as the tree's 'self' card."""
+    if not ctx["is_default"] and str(m.get("_id", m.get("id"))) == str(ctx["root"]["_id"]):
+        m["is_self"] = True
     return m
 
 
@@ -61,6 +70,7 @@ def get_node_color(relations: list) -> dict:
 @router.post("/add", response_model=MemberResponse, status_code=201)
 async def add_member(
     body: MemberCreate,
+    tree_id: Optional[str] = Query(None, description="Which of your family trees (default: your main tree)"),
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -81,6 +91,7 @@ async def add_member(
     """
     members_col = get_members_collection()
     uid         = current_user["id"]
+    ctx         = await get_tree_context(current_user, tree_id)     # ownership of the tree is checked here
 
     if body.relation is None:
         raise HTTPException(
@@ -98,9 +109,9 @@ async def add_member(
             related_oid = ObjectId(body.related_to)
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid 'related_to' member id")
-        related = await members_col.find_one({"_id": related_oid, "user_id": uid})
+        related = await members_col.find_one({"_id": related_oid, "user_id": uid, "tree_id": ctx["tree_id"]})
     else:
-        related = await ensure_self_member(current_user)
+        related = ctx["root"]
         related_oid = related["_id"]
 
     if not related:
@@ -123,6 +134,7 @@ async def add_member(
     now = datetime.utcnow()
     member_doc = {
         "user_id":    uid,
+        "tree_id":    ctx["tree_id"],
         "is_self":    False,
         "first_name": body.first_name,
         "last_name":  body.last_name,
@@ -165,6 +177,7 @@ async def add_member(
 async def get_members(
     page:  int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
+    tree_id: Optional[str] = Query(None, description="Which of your family trees (default: your main tree)"),
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -177,21 +190,20 @@ async def get_members(
     Only returns members belonging to the logged-in user
     (filtered by user_id — each user sees only their family).
     """
-    await ensure_self_member(current_user)      # the user always exists as the root
+    ctx         = await get_tree_context(current_user, tree_id)   # the user always exists as the root
     members_col = get_members_collection()
     skip        = (page - 1) * limit
+    flt         = {"user_id": current_user["id"], "tree_id": ctx["tree_id"]}
 
     # Count total for pagination
-    total = await members_col.count_documents({"user_id": current_user["id"]})
+    total = await members_col.count_documents(flt)
 
-    # Fetch with pagination, sorted by creation date
-    cursor  = members_col.find(
-        {"user_id": current_user["id"]}
-    ).sort([("is_self", -1), ("created_at", 1)]).skip(skip).limit(limit)
+    # Fetch with pagination, root first, then by creation date
+    cursor  = members_col.find(flt).sort([("is_self", -1), ("created_at", 1)]).skip(skip).limit(limit)
 
     members = []
     async for m in cursor:
-        members.append(MemberResponse(**serialize_member(m)))
+        members.append(MemberResponse(**_mark_root(serialize_member(m), ctx)))
 
     return MemberListResponse(
         members=members,
@@ -231,7 +243,11 @@ async def get_member(
     if member["user_id"] != current_user["id"]:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    return MemberResponse(**serialize_member(member))
+    out = serialize_member(member)
+    root_of = await get_trees_collection().find_one({"tree_id": out.get("tree_id"), "root_member_id": out["id"]})
+    if root_of:
+        out["is_self"] = True                       # root card of a non-default tree
+    return MemberResponse(**out)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -312,12 +328,18 @@ async def delete_member(
             detail="You cannot delete yourself — you are the root of your family tree."
         )
 
+    if await get_trees_collection().find_one({"tree_id": member.get("tree_id"), "root_member_id": str(oid)}):
+        raise HTTPException(
+            status_code=400,
+            detail="This person is the root of the family tree. Delete the whole tree instead."
+        )
+
     # Delete the member
     await members_col.delete_one({"_id": oid})
 
-    # Remove all references to this member from other members
+    # Remove all references to this member from other members of the SAME tree
     await members_col.update_many(
-        {"user_id": current_user["id"]},
+        {"user_id": current_user["id"], "tree_id": member.get("tree_id")},
         {"$pull": {"relations": {"member_id": oid}}}
     )
 
@@ -338,6 +360,7 @@ async def link_relationship(
     """
     members_col = get_members_collection()
 
+    await ensure_default_tree(current_user)          # stamps tree_id on any older member
     from_id = ObjectId(body.from_member_id)
     to_id   = ObjectId(body.to_member_id)
 
@@ -347,6 +370,8 @@ async def link_relationship(
 
     if not from_m or not to_m:
         raise HTTPException(status_code=404, detail="One or both members not found")
+    if from_m.get("tree_id") != to_m.get("tree_id"):
+        raise HTTPException(status_code=400, detail="Both people must be in the same family tree")
 
     problem = gender_conflict(body.relation_type.value, from_m.get("gender"))
     if problem:
@@ -380,6 +405,7 @@ async def link_relationship(
 @router.get("/search/query", response_model=MemberListResponse)
 async def search_members(
     q: str = Query(..., min_length=1),
+    tree_id: Optional[str] = Query(None, description="Which of your family trees (default: your main tree)"),
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -390,10 +416,12 @@ async def search_members(
     Returns all members whose name/city/occupation contains "rohit"
     """
     members_col = get_members_collection()
+    ctx         = await get_tree_context(current_user, tree_id)
 
     regex   = {"$regex": q, "$options": "i"}   # case-insensitive
     results = members_col.find({
         "user_id": current_user["id"],
+        "tree_id": ctx["tree_id"],
         "$or": [
             {"first_name": regex},
             {"last_name":  regex},
@@ -404,7 +432,7 @@ async def search_members(
 
     members = []
     async for m in results:
-        members.append(MemberResponse(**serialize_member(m)))
+        members.append(MemberResponse(**_mark_root(serialize_member(m), ctx)))
 
     return MemberListResponse(members=members, total=len(members), page=1, limit=100)
 
@@ -415,6 +443,7 @@ async def search_members(
 @router.get("/birthdays/upcoming")
 async def get_upcoming_birthdays(
     days: int = Query(30, ge=1, le=365),
+    tree_id: Optional[str] = Query(None, description="Which of your family trees (default: your main tree)"),
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -431,7 +460,8 @@ async def get_upcoming_birthdays(
     today       = date.today()
     results     = []
 
-    cursor = members_col.find({"user_id": current_user["id"]})
+    ctx    = await get_tree_context(current_user, tree_id)
+    cursor = members_col.find({"user_id": current_user["id"], "tree_id": ctx["tree_id"]})
     async for m in cursor:
         try:
             dob       = datetime.strptime(m["dob"], "%Y-%m-%d").date()
