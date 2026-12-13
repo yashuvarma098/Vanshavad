@@ -1,12 +1,12 @@
 /**
- * Register.jsx — Fixed version.
+ * Register.jsx — Phase 3.
  *
- * FIXES:
- *   1. Shows exact backend error message instead of generic "Registration failed"
- *   2. handleRegister catches and displays the real detail from the API response
- *   3. fetchDevOtp delay increased to 800ms to ensure backend has stored the OTP
- *   4. Dev OTP box appears correctly after registration
- *   5. All 3 steps preserved and working
+ * CHANGES vs. the previous version (everything else is unchanged):
+ *   1. Identity step has a "Skip for Now" button — Aadhaar demo verification is now OPTIONAL.
+ *   2. Details step collects: full name, email, mobile, password (+ confirm), gender, date of birth.
+ *      Family / surname is optional (taken from the name when empty). "Head of family" is no longer asked.
+ *   3. registerUser() now also sends email + password, and aadhaar_ref = null when Aadhaar was skipped.
+ *   4. OTP step, resend timer, dev-OTP box, exact backend error messages — unchanged.
  */
 
 import React, { useState, useEffect, useRef } from 'react';
@@ -23,11 +23,11 @@ const DEMO_NUMBERS = [
   { number: '567890123456', name: 'Priya Sharma',    dob: '1972-10-18' },
   { number: '678901234567', name: 'Rohit Sharma',    dob: '1995-03-14' },
   { number: '452684588554', name: 'Meera Sharma',    dob: '1999-12-08' },
-  { number: "789012345678", name: "Ravindra Jogelar", dob: "1979-06-24" },
-  
+  { number: '789012345678', name: 'Ravindra Jogelar', dob: '1979-06-24' },
 ];
 
 const STEPS = ['Identity check', 'Personal details', 'OTP verification'];
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export default function Register({ onNavigate }) {
   const { login } = useAuth();
@@ -49,10 +49,14 @@ export default function Register({ onNavigate }) {
 
   // Details fields
   const [fullName,   setFullName]   = useState('');
-  const [familyName, setFamilyName] = useState('');
-  const [gender,     setGender]     = useState('');   // used for the auto-created root member
-  const [headName,   setHeadName]   = useState('');
+  const [email,      setEmail]      = useState('');
   const [mobile,     setMobile]     = useState('');
+  const [password,   setPassword]   = useState('');
+  const [password2,  setPassword2]  = useState('');
+  const [showPw,     setShowPw]     = useState(false);
+  const [gender,     setGender]     = useState('');   // used for the auto-created root member
+  const [dob,        setDob]        = useState('');
+  const [familyName, setFamilyName] = useState('');   // optional
 
   // OTP field
   const [otp, setOtp] = useState('');
@@ -80,7 +84,7 @@ export default function Register({ onNavigate }) {
     }
   };
 
-  // ── Step 0: Aadhaar ───────────────────────────────────────
+  // ── Step 0: Aadhaar (optional) ────────────────────────────
   const handleAadhaar = async (e) => {
     e.preventDefault();
     setError(''); setInfo('');
@@ -102,15 +106,27 @@ export default function Register({ onNavigate }) {
       });
       setAadhaarRef(res.data?.demo_ref || '');
       setFullName(aadhaarName);
+      setDob(aadhaarDob);
       setStep(1);
       setInfo('[DEMO] Identity verified. Fill in your details below.');
     } catch (err) {
       // Show exact backend error
-      const msg = err.response?.data?.detail || err.message || 'Aadhaar verification failed';
+      const msg = !err.response
+        ? 'Cannot connect to server. Make sure the backend is running on port 8000.'
+        : (err.response.data?.detail || 'Aadhaar verification failed');
       setError(msg);
     } finally {
       setLoading(false);
     }
+  };
+
+  // "Skip for Now" — go on without Aadhaar verification
+  const handleSkip = () => {
+    setError('');
+    setAadhaarRef('');
+    setAadhaarNum(''); setAadhaarName(''); setAadhaarDob('');
+    setStep(1);
+    setInfo('Identity verification skipped — you can register without it.');
   };
 
   const fillDemo = (entry) => {
@@ -126,25 +142,31 @@ export default function Register({ onNavigate }) {
     setError(''); setInfo('');
 
     // Client-side validation first
-    if (!fullName.trim()) { setError('Full name is required'); return; }
-    if (!familyName.trim()) { setError('Family / surname is required'); return; }
-    if (!headName.trim()) { setError('Head of family name is required'); return; }
-    if (!gender) { setError('Please select your gender'); return; }
+    if (fullName.trim().length < 2) { setError('Full name is required'); return; }
+    if (!EMAIL_RE.test(email.trim())) { setError('Enter a valid email address'); return; }
     if (!/^\d{10}$/.test(mobile)) {
       setError('Enter a valid 10-digit mobile number (digits only, no spaces)'); return;
     }
+    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      setError('Password must be at least 8 characters and contain a letter and a digit'); return;
+    }
+    if (password !== password2) { setError('The two passwords do not match'); return; }
+    if (!gender) { setError('Please select your gender'); return; }
 
     setLoading(true);
     try {
-      const res = await registerUser({
+      const payload = {
         mobile:      mobile,
         full_name:   fullName.trim(),
-        family_name: familyName.trim(),
-        head_name:   headName.trim(),
+        email:       email.trim().toLowerCase(),
+        password:    password,
         gender:      gender,
-        dob:         aadhaarDob || null,
-        aadhaar_ref: aadhaarRef,
-      });
+        dob:         dob || null,
+        aadhaar_ref: aadhaarRef || null,      // null when "Skip for Now" was used
+      };
+      if (familyName.trim().length >= 2) payload.family_name = familyName.trim();
+
+      const res = await registerUser(payload);
 
       // Success — move to OTP step
       setStep(2);
@@ -156,7 +178,7 @@ export default function Register({ onNavigate }) {
       fetchDevOtp(mobile);
 
     } catch (err) {
-      // ── FIXED: show exact backend error, not generic message ──
+      // ── show exact backend error, not generic message ──
       let msg = 'Registration failed';
 
       if (err.response?.data?.detail) {
@@ -169,11 +191,12 @@ export default function Register({ onNavigate }) {
 
       // Add helpful hints based on status code
       if (err.response?.status === 409) {
-        msg = 'This mobile number is already registered. Please login instead.';
+        msg = err.response?.data?.detail || 'This mobile number is already registered. Please login instead.';
       } else if (err.response?.status === 503) {
         msg = `${msg} — Make sure APP_ENV=development is set in backend/.env`;
       } else if (err.response?.status === 422) {
-        msg = 'Validation error: ' + (err.response?.data?.detail?.[0]?.msg || msg);
+        const d = err.response?.data?.detail;
+        msg = 'Please check your details: ' + (Array.isArray(d) ? (d[0]?.msg || msg) : msg);
       } else if (!err.response) {
         msg = 'Cannot connect to server. Make sure the backend is running on port 8000.';
       }
@@ -277,10 +300,10 @@ export default function Register({ onNavigate }) {
 
         <div style={S.divider} />
 
-        {/* ══ STEP 0 — Aadhaar ══ */}
+        {/* ══ STEP 0 — Aadhaar (optional) ══ */}
         {step === 0 && (
           <form onSubmit={handleAadhaar}>
-            <h2 style={S.formTitle}>Identity Verification</h2>
+            <h2 style={S.formTitle}>Identity Verification <span style={S.optional}>(optional)</span></h2>
 
             <div style={S.demoNotice}>
               <strong>⚠ DEMO MODE:</strong> Synthetic verification only — not connected to UIDAI.
@@ -326,13 +349,20 @@ export default function Register({ onNavigate }) {
             <button style={S.btnPrimary} type="submit" disabled={loading}>
               {loading ? '⏳ Verifying...' : 'Verify Identity →'}
             </button>
+
+            <button type="button" style={S.btnSkip} onClick={handleSkip} disabled={loading}>
+              Skip for Now
+            </button>
+            <p style={S.skipHint}>
+              You can register without Aadhaar. Verification is optional.
+            </p>
           </form>
         )}
 
         {/* ══ STEP 1 — Personal details ══ */}
         {step === 1 && (
           <form onSubmit={handleRegister}>
-            <h2 style={S.formTitle}>Personal Details</h2>
+            <h2 style={S.formTitle}>Create Your Account</h2>
             {info && <Callout type="success">{info}</Callout>}
 
             <label style={S.label}>Full name *</label>
@@ -340,26 +370,14 @@ export default function Register({ onNavigate }) {
               value={fullName}
               onChange={e => setFullName(e.target.value)} />
 
-            <label style={S.label}>Family / surname *</label>
-            <input style={S.input} placeholder="e.g. Sharma"
-              value={familyName}
-              onChange={e => setFamilyName(e.target.value)} />
-
-            <label style={S.label}>Your gender * (you become the root of your family tree)</label>
-            <select style={S.input} value={gender} onChange={e => setGender(e.target.value)}>
-              <option value="">Select gender</option>
-              <option>Male</option>
-              <option>Female</option>
-              <option>Other</option>
-            </select>
-
-            <label style={S.label}>Head of family name *</label>
-            <input style={S.input} placeholder="Name of eldest / head member"
-              value={headName}
-              onChange={e => setHeadName(e.target.value)} />
+            <label style={S.label}>Email *</label>
+            <input style={S.input} type="email" placeholder="you@example.com"
+              autoComplete="email"
+              value={email}
+              onChange={e => setEmail(e.target.value)} />
 
             <label style={S.label}>Mobile number * (OTP will be sent here)</label>
-            <div style={S.mobileRow}>
+            <div style={{ ...S.mobileRow, marginBottom: 4 }}>
               <span style={S.countryCode}>+91</span>
               <input
                 style={{ ...S.input, borderRadius: '0 8px 8px 0', borderLeft: 'none', marginBottom: 0 }}
@@ -370,9 +388,44 @@ export default function Register({ onNavigate }) {
                 onChange={e => setMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
               />
             </div>
-            <p style={{ fontSize: 11, color: '#9CA3AF', margin: '4px 0 14px' }}>
+            <p style={{ fontSize: 11, color: '#9CA3AF', margin: '0 0 14px' }}>
               In development mode, OTP appears on screen — no SMS needed.
             </p>
+
+            <label style={S.label}>Password * (min 8 characters, with a letter and a digit)</label>
+            <input style={S.input} type={showPw ? 'text' : 'password'}
+              autoComplete="new-password"
+              placeholder="Create a password"
+              value={password}
+              onChange={e => setPassword(e.target.value)} />
+
+            <label style={S.label}>Confirm password *</label>
+            <input style={{ ...S.input, marginBottom: 6 }} type={showPw ? 'text' : 'password'}
+              autoComplete="new-password"
+              placeholder="Re-enter the password"
+              value={password2}
+              onChange={e => setPassword2(e.target.value)} />
+            <label style={S.showPw}>
+              <input type="checkbox" checked={showPw} onChange={e => setShowPw(e.target.checked)} />
+              {' '}Show password
+            </label>
+
+            <label style={S.label}>Your gender * (you become the root of your family tree)</label>
+            <select style={S.input} value={gender} onChange={e => setGender(e.target.value)}>
+              <option value="">Select gender</option>
+              <option>Male</option>
+              <option>Female</option>
+              <option>Other</option>
+            </select>
+
+            <label style={S.label}>Date of birth <span style={S.optional}>(optional)</span></label>
+            <input type="date" style={S.input} value={dob}
+              onChange={e => setDob(e.target.value)} />
+
+            <label style={S.label}>Family / surname <span style={S.optional}>(optional — taken from your name if empty)</span></label>
+            <input style={S.input} placeholder="e.g. Sharma"
+              value={familyName}
+              onChange={e => setFamilyName(e.target.value)} />
 
             {error && <Callout type="error">{error}</Callout>}
 
@@ -501,10 +554,14 @@ const S = {
   formTitle:   { fontSize: 17, fontWeight: 600, color: '#0D2B55', marginBottom: 6 },
   formSub:     { fontSize: 13, color: '#6B7280', marginBottom: 14, lineHeight: 1.6 },
   label:       { display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 5 },
+  optional:    { fontWeight: 400, color: '#9CA3AF', fontSize: 11 },
   input:       { width: '100%', padding: '11px 13px', border: '1px solid #D1D5DB', borderRadius: 8, fontSize: 14, color: '#111', outline: 'none', fontFamily: 'inherit', boxSizing: 'border-box', marginBottom: 13 },
   mobileRow:   { display: 'flex', border: '1px solid #D1D5DB', borderRadius: 8, overflow: 'hidden', marginBottom: 0 },
   countryCode: { padding: '11px 12px', background: '#F9FAFB', color: '#374151', fontSize: 14, fontWeight: 600, borderRight: '1px solid #D1D5DB', whiteSpace: 'nowrap' },
   btnPrimary:  { width: '100%', background: '#0D2B55', color: '#fff', border: 'none', padding: 13, borderRadius: 8, fontSize: 14, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', marginBottom: 10 },
+  btnSkip:     { width: '100%', background: 'transparent', color: '#0D2B55', border: '1px solid #0D2B55', padding: 11, borderRadius: 8, fontSize: 14, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', marginBottom: 6 },
+  skipHint:    { fontSize: 11, color: '#9CA3AF', textAlign: 'center', margin: '0 0 6px' },
+  showPw:      { display: 'block', fontSize: 12, color: '#6B7280', marginBottom: 14, cursor: 'pointer' },
   btnBack:     { width: '100%', background: 'transparent', color: '#6B7280', border: '1px solid #D1D5DB', padding: 10, borderRadius: 8, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit', marginBottom: 6 },
   callout:     { borderRadius: 8, padding: '10px 13px', fontSize: 13, marginBottom: 12, lineHeight: 1.6 },
   demoNotice:  { background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: 8, padding: '10px 13px', fontSize: 12, color: '#92400E', marginBottom: 14, lineHeight: 1.6 },

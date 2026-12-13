@@ -109,6 +109,16 @@ async def ensure_indexes():
     )
     logger.info("✅ Created users.mobile_unique_sparse index")
 
+    # one VERIFIED account per email (unverified, abandoned sign-ups never block an email)
+    try:
+        await users.create_index(
+            "email", unique=True, background=True, name="email_unique_verified",
+            partialFilterExpression={"is_verified": True, "email": {"$type": "string"}},
+        )
+        logger.info("✅ Created users.email_unique_verified index")
+    except Exception as e:      # never stop the server because of this optional safety index
+        logger.warning(f"⚠️ Could not create users.email_unique_verified index: {e}")
+
     # ── OTPs collection ───────────────────────────────────────
     otps = db["otps"]
 
@@ -170,18 +180,18 @@ async def ensure_indexes():
     )
     logger.info("✅ Created members text search index")
 
-    #---Multi-tree support (additive - nothing existing is changed)---
-    await members.create_index("tree_id", background=True, name="member_tree_id")
-    trees = db["trees"]
-
-    await trees.create_index("tree_id", unique=True, background=True, name="tree_id_unique")
-    await trees.create_index("owner_id", background=True, name="tree_owner_id")
-
-    #at most one default tree per owner
-    await trees.create_index(
-        "owner_id", unique=True, background=True, name="one_default_tree_per_owner", partialFilterExpression={"is_default": True},
-    
-    )
-    logger.info("Created trees indexes")
+    # ── Multi-tree support (additive — nothing existing is changed) ──
+    try:
+        await members.create_index("tree_id", background=True, name="member_tree_id")
+        trees = db["trees"]
+        await trees.create_index("tree_id", unique=True, background=True, name="tree_id_unique")
+        await trees.create_index("owner_id", background=True, name="tree_owner_id")
+        # at most ONE default tree per owner
+        await trees.create_index(
+            "owner_id", unique=True, background=True, name="one_default_tree_per_owner",
+            partialFilterExpression={"is_default": True},
+        )
+    except Exception as e:      # never stop the server because of these indexes
+        logger.warning(f"⚠️ Could not create multi-tree indexes: {e}")
 
     logger.info("✅ All MongoDB indexes verified and correct")

@@ -17,7 +17,7 @@ from bson import ObjectId
 
 from models.schemas import (
     SendOTPRequest, ResendOTPRequest, VerifyOTPRequest,
-    RegisterRequest, AadhaarVerifyRequest,
+    RegisterRequest, AadhaarVerifyRequest, LoginPasswordRequest,
     TokenResponse, UserResponse, OTPStatusResponse, SuccessResponse,
 )
 from config.database import get_users_collection
@@ -28,6 +28,9 @@ from utils.auth import (
 )
 from utils.otp_service import send_otp_sms
 from utils.self_member import ensure_self_member
+from utils.tree_scope import ensure_default_tree
+from utils.passwords import hash_password, verify_password, DUMMY_HASH
+from pymongo.errors import DuplicateKeyError
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 logger = logging.getLogger(__name__)
@@ -120,6 +123,19 @@ async def register(body: RegisterRequest):
             detail="Mobile number must be exactly 10 digits."
         )
 
+    # Derived / normalised values (family_name and head_name are optional now)
+    full_name   = body.full_name.strip()
+    _parts      = full_name.split()
+    family_name = (body.family_name or (_parts[-1] if len(_parts) > 1 else full_name)).strip()
+    head_name   = (body.head_name or full_name).strip()
+    email       = str(body.email).strip().lower() if body.email else None
+    pw_hash     = hash_password(body.password) if body.password else None
+
+    # Another VERIFIED account already uses this email?
+    if email and await users_col.find_one({"email": email, "is_verified": True, "mobile": {"$ne": mobile}}):
+        raise HTTPException(status_code=409,
+                            detail="This email is already registered. Please login or use another email.")
+
     # Check duplicate mobile
     existing = await users_col.find_one({"mobile": mobile})
     if existing:
@@ -134,11 +150,15 @@ async def register(body: RegisterRequest):
             await users_col.update_one(
                 {"_id": existing["_id"]},
                 {"$set": {
-                    "full_name":   body.full_name.strip(),
-                    "family_name": body.family_name.strip(),
-                    "head_name":   body.head_name.strip(),
+                    "full_name":   full_name,
+                    "family_name": family_name,
+                    "head_name":   head_name,
                     "gender":      body.gender.value if body.gender else existing.get("gender"),
                     "dob":         body.dob or existing.get("dob"),
+                    "email":       email or existing.get("email"),
+                    "password_hash": pw_hash or existing.get("password_hash"),
+                    "aadhaar_ref": body.aadhaar_ref or existing.get("aadhaar_ref"),
+                    "aadhaar_verified": bool(body.aadhaar_ref or existing.get("aadhaar_ref")),
                     "updated_at":  datetime.utcnow(),
                 }}
             )
@@ -165,10 +185,14 @@ async def register(body: RegisterRequest):
     # Create new user document
     new_user = {
         "mobile":      mobile,
-        "full_name":   body.full_name.strip(),
-        "family_name": body.family_name.strip(),
-        "head_name":   body.head_name.strip(),
-        "aadhaar_ref": body.aadhaar_ref,
+        "full_name":   full_name,
+        "family_name": family_name,
+        "head_name":   head_name,
+        "email":       email,
+        "email_verified": False,            # only the mobile number is verified (by OTP)
+        "password_hash":  pw_hash,
+        "aadhaar_ref": body.aadhaar_ref,    # None when the user chose "Skip for Now"
+        "aadhaar_verified": bool(body.aadhaar_ref),
         "gender":      body.gender.value if body.gender else None,
         "dob":         body.dob,
         "is_verified": False,
@@ -350,13 +374,21 @@ async def verify_otp_and_login(body: VerifyOTPRequest):
 
     is_new = not user.get("is_verified", False)
 
-    await users_col.update_one(
-        {"_id": user["_id"]},
-        {"$set": {"is_verified": True, "updated_at": datetime.utcnow()}}
-    )
+    try:
+        await users_col.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"is_verified": True, "updated_at": datetime.utcnow()}}
+        )
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=409,
+            detail="This email was registered by another verified account in the meantime. "
+                   "Please register again with a different email."
+        )
 
     # The user becomes the ROOT of their family tree (created once, reused later)
     await ensure_self_member({**user, "is_verified": True})
+    await ensure_default_tree({**user, "id": str(user["_id"])})   # every account has its own main tree
 
     user_id = str(user["_id"])
     token   = create_access_token({"user_id": user_id, "mobile": mobile})
@@ -369,6 +401,52 @@ async def verify_otp_and_login(body: VerifyOTPRequest):
         full_name=user.get("full_name"),
         family_name=user.get("family_name"),
         is_new_user=is_new,
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+# LOGIN WITH PASSWORD  (optional — the OTP login above is unchanged)
+# ══════════════════════════════════════════════════════════════
+
+MAX_FAILED_LOGINS = 5
+LOCK_MINUTES      = 15
+
+@router.post("/login-password", response_model=TokenResponse)
+async def login_with_password(body: LoginPasswordRequest):
+    """Email-or-mobile + password. Locks the account for 15 minutes after 5 wrong passwords."""
+    from datetime import timedelta
+    users_col  = get_users_collection()
+    ident      = body.identifier.strip()
+    query      = {"mobile": ident} if ident.isdigit() else {"email": ident.lower()}
+    user       = await users_col.find_one({**query, "is_verified": True})
+    wrong      = HTTPException(status_code=401, detail="Incorrect email / mobile or password.")
+
+    if not user or not user.get("password_hash"):
+        verify_password(body.password, DUMMY_HASH)        # same response time either way
+        raise wrong
+
+    now = datetime.utcnow()
+    if user.get("locked_until") and user["locked_until"] > now:
+        mins = int((user["locked_until"] - now).total_seconds() // 60) + 1
+        raise HTTPException(status_code=429, detail=f"Too many wrong attempts. Try again in {mins} minutes.")
+
+    if not verify_password(body.password, user["password_hash"]):
+        fails = user.get("failed_logins", 0) + 1
+        update = {"failed_logins": fails}
+        if fails >= MAX_FAILED_LOGINS:
+            update = {"failed_logins": 0, "locked_until": now + timedelta(minutes=LOCK_MINUTES)}
+        await users_col.update_one({"_id": user["_id"]}, {"$set": update})
+        raise wrong
+
+    await users_col.update_one({"_id": user["_id"]},
+                               {"$set": {"failed_logins": 0, "locked_until": None, "last_login_at": now}})
+    await ensure_self_member(user)
+    await ensure_default_tree({**user, "id": str(user["_id"])})
+    user_id = str(user["_id"])
+    return TokenResponse(
+        access_token=create_access_token({"user_id": user_id, "mobile": user["mobile"]}),
+        token_type="bearer", user_id=user_id, mobile=user["mobile"],
+        full_name=user.get("full_name"), family_name=user.get("family_name"), is_new_user=False,
     )
 
 
@@ -398,6 +476,8 @@ async def setup_profile(body: dict, current_user: dict = Depends(get_current_use
 async def get_me(current_user: dict = Depends(get_current_user)):
     return UserResponse(
         id=current_user["id"],
+        email=current_user.get("email"),
+        aadhaar_verified=bool(current_user.get("aadhaar_verified") or current_user.get("aadhaar_ref")),
         mobile=current_user["mobile"],
         full_name=current_user.get("full_name"),
         family_name=current_user.get("family_name"),

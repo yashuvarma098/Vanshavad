@@ -3,7 +3,7 @@ models/schemas.py — All Pydantic request/response models.
 Added: RegisterRequest, AadhaarVerifyRequest, ResendOTPRequest, OTPStatusResponse
 """
 
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 from typing import Optional, List
 from datetime import datetime
 from enum import Enum
@@ -56,11 +56,26 @@ class RegisterRequest(BaseModel):
     """Registration — full details collected before OTP."""
     mobile:      str = Field(..., min_length=10, max_length=10, pattern=r"^\d{10}$")
     full_name:   str = Field(..., min_length=2, max_length=100)
-    family_name: str = Field(..., min_length=2, max_length=50)
-    head_name:   str = Field(..., min_length=2, max_length=100)
+    family_name: Optional[str] = Field(None, min_length=2, max_length=50)
+    head_name:   Optional[str] = Field(None, min_length=2, max_length=100)
+    email: Optional[EmailStr] = None
+    password: Optional[str] = Field(None, min_length=8, max_length=128)
+
     aadhaar_ref: Optional[str] = None   # demo verification reference
     gender:      Optional[GenderEnum] = None   # used for the auto-created root member
     dob:         Optional[str] = None          # YYYY-MM-DD, from the identity step
+
+    @field_validator("password")
+    @classmethod
+    def _password_strength(cls, v):
+        if v is not None and not (any(c.isalpha() for c in v) and any(c.isdigit() for c in v)):
+            raise ValueError("Password must contain atleast one letter and one digit")
+        return v
+
+class LoginPasswordRequest(BaseModel):
+    """Optional password login. identifier = registered email or 10 digit mobile."""
+    identifier: str = Field(..., min_length=3, max_length=120)
+    password: str = Field(..., min_length=1, max_length=128)
 
 class AadhaarVerifyRequest(BaseModel):
     """Demo Aadhaar identity verification (synthetic data only)."""
@@ -91,6 +106,8 @@ class UserCreate(BaseModel):
 class UserResponse(BaseModel):
     id:          str
     mobile:      str
+    aadhaar_verified: bool = False
+    email:       Optional[str] = None
     full_name:   Optional[str]
     family_name: Optional[str]
     head_name:   Optional[str]
